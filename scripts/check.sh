@@ -8,7 +8,7 @@ main() {
   cd -- "$root"
 
   local missing=0
-  for tool in git python3.10 python3.12 ruff shellcheck shfmt; do
+  for tool in git uv python3.10 python3.12 shellcheck shfmt; do
     if ! command -v "$tool" >/dev/null 2>&1; then
       printf 'Missing development tool: %s\n' "$tool" >&2
       missing=1
@@ -35,8 +35,8 @@ main() {
   done < <(git ls-files -z --cached --others --exclude-standard)
 
   if ((${#python_files[@]})); then
-    ruff check --no-cache -- "${python_files[@]}"
-    ruff format --check --no-cache -- "${python_files[@]}"
+    uv run --locked ruff check --no-cache -- "${python_files[@]}"
+    uv run --locked ruff format --check --no-cache -- "${python_files[@]}"
     for tool in python3.10 python3.12; do
       "$tool" -B -c 'import ast, pathlib, sys; [ast.parse(pathlib.Path(p).read_bytes(), filename=p) for p in sys.argv[1:]]' "${python_files[@]}"
     done

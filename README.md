@@ -14,15 +14,30 @@ Notion is the authoritative design and implementation plan:
 - [Detailed Design](https://app.notion.com/p/426da2b2a80f817db7f0cc3c703df5d2)
 - [Development Plan](https://app.notion.com/p/426da2b2a80f81a4ad92fbe39c47309b)
 
-Baselines: NB-ARCH-20261128-R7, NB-DD-20261128-D4,
-NB-DEV-20261128-R2, NB-UI-20261128-R1.
+Baselines: NB-ARCH-20261128-R9, NB-DD-20261128-D6,
+NB-DEV-20261128-R5, NB-UI-20261128-R1.
 
 ## Development
 
-Read [Coding Standards](docs/coding-standards.md) and [AGENTS.md](AGENTS.md).
-Run `bash scripts/check.sh` after installing the development-only tools
-listed in the standards. A missing tool is a failed check, not a pass.
+Use uv to manage Python and project dependencies. The default development
+interpreter is Python 3.10; Python 3.12 compatibility remains required.
 
-Repository initialized; production implementation and qualification are not
-yet complete. No runtime installation, network operation or release is provided
-by this initial repository.
+```bash
+uv sync --locked
+uv run --locked python -m network_bridge --help
+uv run --locked python -m network_bridge --version
+./scripts/check.sh
+```
+
+Read [Coding Standards](docs/coding-standards.md) and [AGENTS.md](AGENTS.md).
+The application is not yet implemented. Develop backend modules first;
+add focused tests when actual code or a specific mechanism needs validation.
+Formal TUI development follows the backend integration gate S6-00.
+
+## Packaging
+
+The repository does not contain vendored dependencies, native binaries,
+third-party license copies, or generated releases. Native backends are
+acquired as needed for their implementation tasks. S7 assembles the
+portable release from the approved inputs and collects applicable licenses.
+The target machines do not need uv to run the eventual portable release.

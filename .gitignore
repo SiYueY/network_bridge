@@ -15,6 +15,7 @@ htmlcov/
 /dist/
 /artifacts/
 *.AppImage
+*.whl
 *.zip
 
 # Local configuration and secrets (never commit live profiles or keys)
@@ -40,3 +41,7 @@ known_hosts
 *.swp
 *~
 .DS_Store
+
+# Generated private dependencies (never commit)
+/network_bridge/site-packages/
+/network_bridge/tools/

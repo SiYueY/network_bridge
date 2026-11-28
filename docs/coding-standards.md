@@ -126,7 +126,7 @@ must be explicitly marked; they must not exit or change caller shell options.
 - UI changes require actual rendering review at relevant terminal sizes.
   Do not replace visual review or actual qualification with unit test success.
 - Review the diff; no secrets, active profiles, caches, build output, or
-  mock production state. Preserve approved dependency locks and manifests.
+  mock production state. Preserve the approved uv.lock.
   Use concise imperative English commit subjects. No automatic commit/push.
 - Developer tools are separate from the portable runtime. Ruff, ShellCheck
   and shfmt are not shipped or required to launch the application.
@@ -140,12 +140,12 @@ Recorded on Ubuntu 22.04 amd64, 2026-11-28. These tools are development-only.
 
 | Tool | Version / provenance |
 | --- | --- |
-| Ruff | 0.17.6, installed by uv in an isolated user-level tool environment |
+| Ruff | 0.17.6, uv project development dependency |
 | ShellCheck | 0.8.0, existing system executable |
 | shfmt | Ubuntu Jammy package 3.4.3-1, SHA256 checked against APT metadata; binary reports (devel) |
 | Python | 3.10.12 and 3.12.12 |
 
-Ruff can be reproduced with `uv tool install --python 3.12 ruff==0.17.6`.
+Run `uv sync --locked` to prepare Python dependencies and Ruff.
 For shfmt, the recorded Jammy package is the version baseline; it may be
 installed by the package manager or extracted into a user-local binary
 directory after verifying the package against trusted APT metadata.
@@ -154,15 +154,15 @@ actual versions. Do not add these tools to the runtime vendor directory.
 
 ### Run checks
 
-Required developer tools: Ruff (lint and format), ShellCheck, shfmt, Bash,
-Python 3.10 and 3.12. Install them separately in the development environment
-when authorized; do not install into the application vendor directory.
+Required developer tools: uv, ShellCheck, shfmt, Bash, Python 3.10 and 3.12.
+Ruff is managed in the uv dev group. None is a portable runtime dependency.
 
 ```bash
 bash scripts/check.sh
 ```
 
-Manual formatting: ruff check --fix (review changes), ruff format, and
+Manual formatting: uv run --locked ruff check --fix (review changes),
+uv run --locked ruff format, and
 shfmt -ln bash -i 2 -ci -w on changed first-party shell files.
 The check script is read-only with respect to source; missing tools fail
 explicitly. Test fixture data and upstream code are excluded from formatting.

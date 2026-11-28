@@ -1,4 +1,20 @@
-# Development tooling only; not a pip installation or packaging contract.
+[project]
+name = "network-bridge"
+version = "0.0.0+dev"
+description = "Lightweight portable robot network access"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "textual==8.2.8",
+    "sshuttle==2.0.0",
+    "proxy.py==2.4.10",
+]
+
+[dependency-groups]
+dev = ["ruff==0.17.6"]
+
+[tool.uv]
+package = false
+
 [tool.ruff]
 target-version = "py310"
 line-length = 88
