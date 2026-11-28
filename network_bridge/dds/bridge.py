@@ -43,7 +43,13 @@ async def _deploy(
     """Upload only fixed files into a freshly created remote private directory."""
     arch = (await _remote(path, "/usr/bin/uname", "-m")).decode().strip()
     digest = await asyncio.to_thread(verify_artifact, artifact, arch)
-    raw = await _remote(path, "/usr/bin/mktemp", "-d", "/tmp/nb-XXXXXXXXXX")
+    try:
+        raw = await _remote(path, "/usr/bin/mktemp", "-d", "/tmp/nb-XXXXXXXXXX")
+    except (OperationError, asyncio.CancelledError) as exc:
+        # A lost response does not prove that mktemp failed to create a directory.
+        raise OperationError(
+            ErrorCode.CLEANUP_PENDING, "Remote staging creation unconfirmed"
+        ) from exc
     work = raw.decode().strip()
     if not re.fullmatch(r"/tmp/nb-[A-Za-z0-9]+", work):
         raise OperationError(
@@ -84,7 +90,11 @@ async def _deploy(
                     ErrorCode.ARTIFACT_INVALID, "Remote deployment digest mismatch"
                 )
         return work
-    except BaseException:
+    except BaseException as exc:
+        if isinstance(exc, OperationError) and exc.code is ErrorCode.CLEANUP_PENDING:
+            raise OperationError(
+                ErrorCode.CLEANUP_PENDING, "Remote staging retained: " + work
+            ) from exc
         # The directory is exclusive; remove only the known files, not unknown contents.
         try:
             await _remote(
@@ -237,6 +247,15 @@ async def start_bridged(
         if journal is not None and exc.code is not ErrorCode.CLEANUP_PENDING:
             journal.finish(unit_id, "remote_router")
         raise
+    if journal is not None:
+        journal.owned(
+            unit_id,
+            "remote_router",
+            {
+                "work": work,
+                "config_sha256": hashlib.sha256(config.encode()).hexdigest(),
+            },
+        )
     directory = Directory(
         work,
         frozenset(

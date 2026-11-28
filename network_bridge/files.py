@@ -166,11 +166,16 @@ async def _batch(
                     raise OperationError(
                         ErrorCode.SPACE_UNVERIFIED, "Local stage capacity exhausted"
                     )
-        return await task
+        return await asyncio.shield(task)
     finally:
         if not task.done():
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            outcomes = await asyncio.gather(task, return_exceptions=True)
+            if (
+                isinstance(outcomes[0], OperationError)
+                and outcomes[0].code is ErrorCode.CLEANUP_PENDING
+            ):
+                raise outcomes[0]
 
 
 def _check(result: CommandResult) -> None:
@@ -294,8 +299,9 @@ async def upload(
                 raise OperationError(
                     ErrorCode.VERIFY_FAILED, "Upload content or source changed"
                 )
-            verification = "verified"
+            # Stage content is verified, but final-path content is not yet established.
             commit = "unknown"
+            verification = "not_verified"
             record()
             result = await _batch(
                 path, spec, "ln " + _arg(stage) + " " + _arg(spec.target_path), deadline
@@ -318,7 +324,9 @@ async def upload(
                 )
             commit = "committed"
             record()
-            if not spec.same_object_confirmed:
+            if spec.same_object_confirmed:
+                verification = "verified"
+            else:
                 verification = "not_verified"
                 check.unlink()
                 _check(

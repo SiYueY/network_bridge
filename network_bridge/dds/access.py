@@ -111,7 +111,7 @@ def _clean_work(work: Path) -> None:
     tmp = work / "tmp"
     if work.is_symlink() or tmp.is_symlink():
         raise OSError("Unexpected symlink in owned work directory")
-    for item in tmp.iterdir():
+    for item in tmp.iterdir() if tmp.exists() else ():
         if (
             not re.fullmatch(r"appimage_extracted_[a-f0-9]+", item.name)
             or item.is_symlink()
@@ -120,7 +120,8 @@ def _clean_work(work: Path) -> None:
         ):
             raise OSError("Unexpected entry in Router extraction directory")
         shutil.rmtree(item)
-    tmp.rmdir()
+    if tmp.exists():
+        tmp.rmdir()
     (work / "router.yaml").unlink(missing_ok=True)
     for name in ("env.sh", "udp.xml"):
         (work / name).unlink(missing_ok=True)
@@ -175,7 +176,8 @@ class DirectAccess:
         if result.cleanup is not Cleanup.CONFIRMED:
             return result
         try:
-            _clean_work(self.work)
+            if self.work.exists() or self.work.is_symlink():
+                _clean_work(self.work)
             if self.journal is not None:
                 self.journal.finish(self.unit_id, "process")
             self.cleaned = True
@@ -236,8 +238,19 @@ async def start_local_config(
     digest = await asyncio.to_thread(verify_artifact, artifact, platform.machine())
     private_directory(runtime)
     work = Path(tempfile.mkdtemp(prefix="dds-", dir=runtime))
-    (work / "tmp").mkdir(mode=0o700)
-    atomic_private_write(work / "router.yaml", configuration.encode())
+    try:
+        (work / "tmp").mkdir(mode=0o700)
+        atomic_private_write(work / "router.yaml", configuration.encode())
+    except OSError as exc:
+        try:
+            _clean_work(work)
+        except OSError:
+            raise OperationError(
+                ErrorCode.CLEANUP_PENDING, "Local staging retained: " + str(work)
+            ) from exc
+        raise OperationError(
+            ErrorCode.START_FAILED, "Local Router configuration unavailable"
+        ) from exc
     directory = Directory(
         work.name, frozenset(p["name"] for p in participants if p["kind"] != "echo")
     )

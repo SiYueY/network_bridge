@@ -26,7 +26,7 @@ from network_bridge.model import (
     OpResult,
     Profile,
 )
-from network_bridge.network import addresses, parse_addresses, route_to
+from network_bridge.network import addresses, parse_addresses, parse_route, route_to
 from network_bridge.recovery import RiskJournal, private_directory
 from network_bridge.shell import open_local, open_remote
 from network_bridge.ssh import (
@@ -159,6 +159,7 @@ class _Unit:
     spec: OperationSpec | None = None
     monitor: asyncio.Task | None = None
     stopping: bool = False
+    path_facts: tuple = ()
 
 
 @dataclass
@@ -824,6 +825,9 @@ class Session:
                     )
                 handle = await start_forward(spec.path, spec.forward)
                 kind = "mapping"
+            path_facts = (
+                await self._dds_path(spec, handle) if isinstance(spec, DdsSpec) else ()
+            )
             async with self._lock:
                 if (
                     not request.canceled.is_set()
@@ -833,6 +837,7 @@ class Session:
                     self._units[unit_id] = _Unit(
                         kind, handle, management, management_work, spec
                     )
+                    self._units[unit_id].path_facts = path_facts
                     self._stop_locks[unit_id] = asyncio.Lock()
                     self._units[unit_id].monitor = asyncio.create_task(
                         self._monitor(unit_id)
@@ -849,12 +854,18 @@ class Session:
                 cleanup=result.cleanup,
             )
         except OperationError as exc:
+            code, message = exc.code, str(exc)
+            if handle is not None and unit_id not in self._units:
+                rollback = await handle.stop()
+                if rollback.cleanup is not Cleanup.CONFIRMED:
+                    code = ErrorCode.CLEANUP_PENDING
+                    message = "Native startup rollback unconfirmed"
             cleanup = (
                 Cleanup.PENDING
-                if exc.code is ErrorCode.CLEANUP_PENDING
+                if code is ErrorCode.CLEANUP_PENDING
                 else Cleanup.CONFIRMED
             )
-            result = _failure(exc.code, str(exc), self._id, request_id, cleanup=cleanup)
+            result = _failure(code, message, self._id, request_id, cleanup=cleanup)
             if cleanup is Cleanup.PENDING:
                 self._pending.append(result)
             return result
@@ -887,8 +898,73 @@ class Session:
                 if not owner.done():
                     owner.set_result(None)
 
+    async def _dds_path(
+        self, spec: DdsSpec, handle: DirectAccess | BridgedAccess
+    ) -> tuple:
+        """Observe only the interfaces and WAN routes of this live DDS generation."""
+        local = await addresses()
+        wanted = {"127.0.0.1"} if not spec.preview else set()
+        if isinstance(handle, BridgedAccess):
+            remote = await run_checked(
+                handle.path,
+                ("/usr/sbin/ip", "-j", "-4", "address", "show"),
+                asyncio.get_running_loop().time() + 5,
+            )
+            remote_addresses = parse_addresses(remote.stdout)
+            remote_wanted = {spec.policy.lan_interface}
+            if not spec.preview:
+                wanted.add(spec.policy.local_wan_ip)
+                remote_wanted.add(spec.policy.bridge_wan_ip)
+            if not remote_wanted <= {a.address for a in remote_addresses if a.up}:
+                raise OperationError(
+                    ErrorCode.PATH_UNKNOWN, "Bridge DDS interface lost"
+                )
+            facts = tuple(
+                sorted(
+                    (a.interface, a.address, a.prefix)
+                    for a in remote_addresses
+                    if a.up and a.address in remote_wanted
+                )
+            )
+            if not spec.preview:
+                route = await route_to(spec.policy.bridge_wan_ip)
+                raw = await run_checked(
+                    handle.path,
+                    (
+                        "/usr/sbin/ip",
+                        "-j",
+                        "-4",
+                        "route",
+                        "get",
+                        spec.policy.local_wan_ip,
+                    ),
+                    asyncio.get_running_loop().time() + 5,
+                )
+                reverse = parse_route(raw.stdout, spec.policy.local_wan_ip)
+                if (
+                    route.source != spec.policy.local_wan_ip
+                    or reverse.source != spec.policy.bridge_wan_ip
+                ):
+                    raise OperationError(
+                        ErrorCode.PATH_UNKNOWN, "DDS WAN route changed"
+                    )
+                facts += (route, reverse)
+        else:
+            wanted.add(spec.policy.lan_interface)
+            facts = ()
+        if not wanted <= {a.address for a in local if a.up}:
+            raise OperationError(ErrorCode.PATH_UNKNOWN, "Local DDS interface lost")
+        return facts + tuple(
+            sorted(
+                (a.interface, a.address, a.prefix)
+                for a in local
+                if a.up and a.address in wanted
+            )
+        )
+
     async def _monitor(self, unit_id: str) -> None:
         """Withdraw a concrete unit when its native owner or Bridge lease fails."""
+        next_path_check = asyncio.get_running_loop().time() + 5
         while True:
             await asyncio.sleep(1)
             unit = self._units.get(unit_id)
@@ -905,6 +981,20 @@ class Session:
                 )
             else:
                 children = (handle.child,)
+            if (
+                isinstance(unit.spec, DdsSpec)
+                and asyncio.get_running_loop().time() >= next_path_check
+            ):
+                next_path_check = asyncio.get_running_loop().time() + 5
+                try:
+                    if await self._dds_path(unit.spec, handle) != unit.path_facts:
+                        raise OperationError(ErrorCode.PATH_UNKNOWN, "DDS path changed")
+                except OperationError as exc:
+                    result = await self.stop(unit_id)
+                    self._last_failure = replace(
+                        result, state="Failed", error_code=exc.code, message=str(exc)
+                    )
+                    return
             if (
                 isinstance(unit.spec, DdsSpec)
                 and not unit.spec.preview

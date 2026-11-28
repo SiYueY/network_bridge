@@ -20,9 +20,30 @@ owned_group() {
 }
 cleanup() {
   trap - EXIT TERM INT HUP
-  local i entry
+  local i entry raw exe native=''
+  local -a fields
   if owned_group; then
-    kill -TERM -- "-$pid" 2>/dev/null || true
+    # Let AppImage reap its own native Router before terminating the wrapper.
+    for entry in /proc/[0-9]*; do
+      [[ -r "$entry/stat" ]] || continue
+      IFS= read -r raw <"$entry/stat" 2>/dev/null || continue
+      read -ra fields <<<"${raw##*) }"
+      [[ ${fields[2]-} == "$pid" ]] || continue
+      exe=$(readlink "$entry/exe" 2>/dev/null) || continue
+      [[ "$exe" == "$work"/tmp/appimage_extracted_*/usr/bin/ddsrouter ]] || continue
+      native=${entry##*/}
+      break
+    done
+    if [[ -n "$native" ]] && owned_group; then
+      kill -TERM -- "$native" 2>/dev/null || true
+      for ((i = 0; i < 40; i++)); do
+        owned_group || break
+        sleep .1
+      done
+    fi
+    if owned_group; then
+      kill -TERM -- "-$pid" 2>/dev/null || true
+    fi
     for ((i = 0; i < 50; i++)); do
       kill -0 -- "-$pid" 2>/dev/null || break
       sleep .1

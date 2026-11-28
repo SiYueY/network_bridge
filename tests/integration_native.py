@@ -8,10 +8,19 @@ import signal
 import time
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from network_bridge.files import TransferSpec, download, open_native, upload
 from network_bridge.internet import InternetSpec, start_internet
-from network_bridge.model import Cleanup, Host, OperationError, Profile, Remote
+from network_bridge.model import (
+    Cleanup,
+    ErrorCode,
+    Host,
+    OperationError,
+    Profile,
+    Remote,
+)
+from network_bridge.process import CommandResult
 from network_bridge.session import (
     Confirmation,
     ManagedFileRequest,
@@ -294,9 +303,89 @@ async def main(work, path, file_path, known):
             upload(handle.path, replace(spec, target_path=str(work / "bad*name")))
         )
         await refused(upload(handle.path, replace(spec, stable_trusted=False)))
+        # Real native commit, with its successful response discarded at the client boundary.
+        # No production code is replaced and no second ln may be issued.
+        from network_bridge import files
+
+        native_batch = files._batch
+        issued = []
+        lost = work / "lost-ack"
+
+        async def lose_ack(*args, **kwargs):
+            command = args[2]
+            outcome = await native_batch(*args, **kwargs)
+            if command.startswith("ln "):
+                issued.append(command)
+                assert outcome.returncode == 0
+                return CommandResult(255, b"", b"connection lost", timeout=True)
+            return outcome
+
+        with patch.object(files, "_batch", lose_ack):
+            result = await upload(handle.path, replace(spec, target_path=str(lost)))
+        assert result.commit == "unknown" and result.verification == "not_verified", (
+            result
+        )
+        assert (
+            result.error_code is ErrorCode.COMMIT_UNKNOWN
+            and result.cleanup is Cleanup.PENDING
+        ), result
+        assert len(issued) == 1 and lost.read_bytes() == data
+        retained = Path(result.retained_artifacts[0])
+        assert (retained / "payload").read_bytes() == data
+        print(
+            "Real hardlink + discarded ACK: CommitUnknown, retained stage, no retry: PASS",
+            flush=True,
+        )
+        # The isolated fixture owns these files, and has observed actual inode identity.
+        assert (retained / "payload").stat().st_ino == lost.stat().st_ino
+        (retained / "payload").unlink()
+        retained.rmdir()
         symlink = work / "link"
         symlink.symlink_to(source)
         await refused(upload(handle.path, replace(spec, local_path=symlink)))
+        large = work / "cancel-source"
+        large.write_bytes(b"x" * (1024 * 1024))
+        final = work / "cancel-target"
+        limited = replace(
+            spec,
+            local_path=large,
+            target_path=str(final),
+            expected_size=large.stat().st_size,
+            rate_kbit=128,
+        )
+        task = asyncio.create_task(upload(handle.path, limited))
+        deadline = asyncio.get_running_loop().time() + 8
+        try:
+            while asyncio.get_running_loop().time() < deadline:
+                partials = [
+                    p
+                    for p in work.glob(".nb-*/payload")
+                    if 0 < p.stat().st_size < large.stat().st_size
+                ]
+                if partials:
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                raise AssertionError("Expected actual partial at native rate limit")
+            started = asyncio.get_running_loop().time()
+            task.cancel()
+            outcome = await asyncio.wait_for(task, 15)
+            assert (
+                outcome.error_code is ErrorCode.CANCELED
+                and outcome.commit == "not_committed"
+            ), outcome
+            assert outcome.cleanup is Cleanup.CONFIRMED and not final.exists(), outcome
+            assert not list(work.glob(".nb-*/payload"))
+            print(
+                "Rate-limited native partial cancellation: PASS",
+                round(asyncio.get_running_loop().time() - started, 3),
+                flush=True,
+            )
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
     finally:
         assert (await release_management(handle)).cleanup is Cleanup.CONFIRMED
     print(
