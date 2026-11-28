@@ -1,0 +1,175 @@
+# Coding Standards
+
+## 1. Scope and conventions
+
+Applies to first-party Python, Bash, configuration, and tests. Upstream vendored
+sources are not reformatted; their original license and provenance are preserved.
+Notion Detailed Design is the authority for architecture and behavioral contracts.
+These standards do not introduce runtime dependencies or new product features.
+
+| Topic | Python | Bash |
+| --- | --- | --- |
+| Baseline | Python 3.10 syntax/API; test on 3.10 and 3.12 | Bash 5.1-compatible on Ubuntu 22.04/24.04 |
+| Style reference | PEP 8 / PEP 257 | Google Shell Style Guide (project subset) |
+| Indentation | 4 spaces | 2 spaces |
+| Line length | 88 preferred, formatter-managed | 88 preferred; do not break literal data |
+| Encoding | UTF-8, LF, final newline | UTF-8, LF, final newline |
+| Format | Ruff format, double quotes | shfmt -ln bash -i 2 -ci |
+| Lint | Ruff E4/E7/E9/F/I/B/UP | ShellCheck, bash -n |
+
+English identifiers, comments, docstrings, UI strings, log messages and commit
+subjects are the default. Documentation may use Chinese. Comments explain
+decisions, constraints, ownership and non-obvious behavior, not obvious syntax.
+Do not add boilerplate comments or speculative abstractions.
+
+## 2. Python
+
+### 2.1 Naming, modules and formatting
+
+- Modules, packages, functions, methods and variables: snake_case.
+- Classes and enums: PascalCase; constants and enum members: UPPER_SNAKE_CASE.
+- Internal names use a leading underscore. Use domain vocabulary from the
+  design (Local, Bridge, Remote, Target, Session, LAN/WAN/Loopback).
+- Prefer explicit imports: standard library, third party, then project.
+  No wildcard imports; no unnecessary aliases or circular imports.
+- Use pathlib, f-strings, dataclasses, Enum and built-in generics where appropriate.
+  Use X | None for optional values; do not use 3.11+ syntax/API unguarded.
+- Use double quotes as normalized by Ruff. Avoid manual alignment and
+  semicolon-separated statements. Long URLs, literal protocol data and exact
+  command fixtures may exceed 88 columns.
+- Use PEP 257 docstrings on public modules, types and nontrivial public
+  functions: summarize behavior, ownership, failure, side effects and cancellation
+  when relevant. Do not repeat type annotations in prose.
+
+### 2.2 API, configuration and architecture
+
+- Annotate public interfaces, cross-module boundaries and nontrivial return types.
+  Avoid Any unless native/untyped integration requires it; narrow it at the boundary.
+- Prefer small cohesive functions, explicit dependencies, immutable intent/value
+  objects where designed, and direct composition. Avoid premature managers,
+  registries, DI, event buses, deep inheritance and arbitrary LOC limits.
+- Validate untrusted configuration at the boundary: exact schema, address/port,
+  scope, unknown keys, non-finite numbers and other DD constraints. Use existing
+  atomic write and permissions contract; no silent fallback or hidden defaults.
+- Session owns business coordination; backend modules own native resources;
+  TUI owns presentation and user input. No network/process side effects on import.
+- Follow the designed result/error types. Catch only expected exceptions at the
+  appropriate boundary; preserve causes with raise ... from exc. No bare except,
+  swallowed failures, or broad catch-and-continue. Use finally/context managers
+  for owned resource cleanup.
+
+### 2.3 Native processes, concurrency and security
+
+- Use explicit argv with subprocess/asyncio subprocess; shell=False.
+  Never interpolate untrusted data into shell commands or use eval/exec as a parser.
+  Native SSH remote command encoding follows its separate DD contract.
+- Bound waits, output/log buffers, retries and concurrent operations; use
+  monotonic time for elapsed/deadline logic. Do not block the Textual event loop.
+- Preserve generation/request identity and cancellation semantics. Release
+  only owned resources, drain pipes and reap children; propagate cancellation
+  after cleanup. No broad pkill, killall, global firewall restoration or unsafe
+  retries; enforce DD's exact resource and TTY contracts.
+- Use standard logging and existing bounded/redacted event paths; no password,
+  token, private key, business payload or sensitive argv in logs. Do not print
+  diagnostics directly over the active TUI. Credentials stay in native SSH
+  authentication, not config, process argv or repository.
+- No new dependency merely for convenience. Keep Python business logic
+  testable without network side effects.
+
+## 3. Bash
+
+### 3.1 Scope and style
+
+Bash is for launch, build, packaging and focused test orchestration, not an
+alternative implementation of Session, DDS, NAT, SSH or file transfer contracts.
+Use #!/bin/bash for shipped Bash scripts on supported Ubuntu systems.
+Standalone developer scripts also use Bash. Source-only environment snippets
+must be explicitly marked; they must not exit or change caller shell options.
+
+- Functions and local variables use snake_case; constants and exported
+  environment variables use UPPER_SNAKE_CASE. Use local in functions and
+  readonly for true constants. Declare and assign command substitutions
+  separately when exit status matters.
+- Use main "$@" for nontrivial executable scripts; quote expansions,
+  use "$@" (not $*), arrays for argv, [[ ... ]] for Bash tests,
+  $(...) for substitutions and printf for predictable output.
+- Use -- before path operands where supported. Resolve resources relative
+  to the script, not caller cwd; support paths containing spaces.
+- Prefer clear early errors and explicit return codes. For standalone scripts
+  use set -euo pipefail when appropriate; explicitly handle expected nonzero
+  exits and pipeline status. Errexit does not replace error handling.
+- Do not use eval, unquoted expansions, parsing ls, unchecked globbing,
+  or command strings assembled from user input. Avoid unnecessary subshells
+  and external processes.
+
+### 3.2 Resource ownership and failure handling
+
+- Use mktemp and ownership-aware trap cleanup for temporary resources;
+  preserve exit status and signal semantics. No deletion of guessed paths,
+  shared state, unrelated processes or entire system rulesets.
+- No automatic sudo, package installation or permanent system configuration.
+  The approved native sshuttle privilege path and DD-specific TTY lifecycle
+  remain authoritative; never put passwords in shell files or commands.
+- Use exec for thin launchers where the child must receive signals directly.
+  Sourced snippets and native wrappers must respect their exact contracts.
+- ShellCheck warnings are fixed or narrowly suppressed with a local reason;
+  no global disable. Use shfmt for deterministic formatting.
+
+## 4. Testing, review and Git
+
+- Prefer unittest and standard library facilities; use existing test tools
+  only where justified. Test success, relevant failure/cancellation and
+  resource isolation. No real robot commands or network modifications by default.
+- Run focused tests for changed code, plus syntax/lint/format checks.
+  Test actual runtime compatibility on both Python 3.10 and 3.12 as required;
+  Ruff's py310 target is not proof of API compatibility.
+- UI changes require actual rendering review at relevant terminal sizes.
+  Do not replace visual review or actual qualification with unit test success.
+- Review the diff; no secrets, active profiles, caches, build output, or
+  mock production state. Preserve approved dependency locks and manifests.
+  Use concise imperative English commit subjects. No automatic commit/push.
+- Developer tools are separate from the portable runtime. Ruff, ShellCheck
+  and shfmt are not shipped or required to launch the application.
+  Record actual tool versions for repeatable checks; lock dev versions before CI.
+
+## 5. Local checks
+
+### Development tool baseline
+
+Recorded on Ubuntu 22.04 amd64, 2026-11-28. These tools are development-only.
+
+| Tool | Version / provenance |
+| --- | --- |
+| Ruff | 0.17.6, installed by uv in an isolated user-level tool environment |
+| ShellCheck | 0.8.0, existing system executable |
+| shfmt | Ubuntu Jammy package 3.4.3-1, SHA256 checked against APT metadata; binary reports (devel) |
+| Python | 3.10.12 and 3.12.12 |
+
+Ruff can be reproduced with `uv tool install --python 3.12 ruff==0.17.6`.
+For shfmt, the recorded Jammy package is the version baseline; it may be
+installed by the package manager or extracted into a user-local binary
+directory after verifying the package against trusted APT metadata.
+Other platforms should use compatible upstream builds, recording their
+actual versions. Do not add these tools to the runtime vendor directory.
+
+### Run checks
+
+Required developer tools: Ruff (lint and format), ShellCheck, shfmt, Bash,
+Python 3.10 and 3.12. Install them separately in the development environment
+when authorized; do not install into the application vendor directory.
+
+```bash
+bash scripts/check.sh
+```
+
+Manual formatting: ruff check --fix (review changes), ruff format, and
+shfmt -ln bash -i 2 -ci -w on changed first-party shell files.
+The check script is read-only with respect to source; missing tools fail
+explicitly. Test fixture data and upstream code are excluded from formatting.
+
+References: [PEP 8](https://peps.python.org/pep-0008/),
+[PEP 257](https://peps.python.org/pep-0257/),
+[Google Shell Style Guide](https://google.github.io/styleguide/shellguide.html),
+[Ruff](https://docs.astral.sh/ruff/),
+[ShellCheck](https://www.shellcheck.net/),
+[shfmt](https://github.com/mvdan/sh).

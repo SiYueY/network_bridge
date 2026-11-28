@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Local build and release output
+/build/
+/dist/
+/artifacts/
+*.AppImage
+*.zip
+
+# Local configuration and secrets (never commit live profiles or keys)
+/config.local.json
+/config.local/
+/.local/
+/runtime/
+/recovery/
+/logs/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa
+id_ed25519
+known_hosts
+*.sock
+
+# Editor and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
