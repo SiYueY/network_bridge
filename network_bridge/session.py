@@ -13,7 +13,7 @@ from uuid import uuid4
 from network_bridge.config import validate
 from network_bridge.dds.access import DirectAccess, start_direct, verify_artifact
 from network_bridge.dds.bridge import BridgedAccess, start_bridged
-from network_bridge.dds.discovery import volatile_scope
+from network_bridge.dds.discovery import DiscoveryEvent, volatile_scope
 from network_bridge.dds.environment import child_environment, write_environment
 from network_bridge.files import (
     ResumeSlot,
@@ -152,6 +152,10 @@ class UnitSnapshot:
     topics: tuple[tuple[str, str], ...] = ()
     discovery_incomplete: bool | None = None
     endpoint: str | None = None
+    discovery: tuple[DiscoveryEvent, ...] = ()
+    mode: str | None = None
+    target: str | None = None
+    dds_policy: DdsIntent | None = None
 
 
 @dataclass(frozen=True)
@@ -1646,6 +1650,22 @@ class Session:
                     directory.source_topics() if directory else (),
                     directory.incomplete if directory else None,
                     endpoint,
+                    tuple(
+                        event
+                        for event in directory.endpoints.values()
+                        if event.participant == "lan"
+                    )
+                    if directory
+                    else (),
+                    ("preview" if unit.spec.preview else "access")
+                    if isinstance(unit.spec, DdsSpec)
+                    else (
+                        handle.spec.direction if isinstance(handle, Forward) else None
+                    ),
+                    unit.spec.target
+                    if isinstance(unit.spec, (MappingSpec, InternetRequest))
+                    else None,
+                    unit.spec.policy if isinstance(unit.spec, DdsSpec) else None,
                 )
             )
 

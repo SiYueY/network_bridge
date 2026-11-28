@@ -116,11 +116,15 @@ async def start_internet(
                 raise OperationError(
                     ErrorCode.MISSING_DEPENDENCY, "proxy.py unavailable"
                 ) from exc
+            portable = Path(__file__).resolve().parent / "site-packages/bin/proxy"
+            prefix = (
+                (str(portable),)
+                if portable.is_file()
+                else (str(Path(sys.executable).absolute()), "-m", "proxy")
+            )
             proxy = await spawn(
-                (
-                    str(Path(sys.executable).absolute()),
-                    "-m",
-                    "proxy",
+                prefix
+                + (
                     "--hostname",
                     address,
                     "--port",

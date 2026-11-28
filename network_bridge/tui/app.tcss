@@ -1,0 +1,24 @@
+Screen { background: #17191c; color: #e0e5e9; align-horizontal: center; }
+#workspace { width: 100%; max-width: 84; height: 100%; padding: 0 2; }
+#header { height: 1; }
+#heading { width: 1fr; text-style: bold; }
+#network, #bridge { border: round #566470; margin-top: 1; padding: 0 1; }
+#network { height: 6; }
+#topology { height: 4; align: center middle; }
+#topology Static { width: 1fr; content-align: center middle; height: 4; }
+#bridge { height: 11; }
+.feature { height: 1; margin-bottom: 1; width: 100%; padding: 0 1; background: #17191c; border: none; color: #e0e5e9; content-align: left middle; }
+.feature:focus { background: #293b40; }
+#bar { height: 3; margin-top: 1; align-vertical: middle; }
+#command { width: 1fr; height: 3; }
+.icon { height: 1; min-width: 5; border: none; padding: 0 1; background: #17191c; }
+#network-button { width: 5; }
+#bar Button { width: auto; min-width: 7; }
+ModalScreen { align: center middle; background: #000000 55%; }
+.dialog { width: 92%; max-width: 78; height: auto; max-height: 90%; border: round #9bbfc2; padding: 1 2; background: #202429; }
+.dialog-title { text-style: bold; margin-bottom: 1; }
+.dialog Input { height: 3; }
+.actions { height: 3; align-horizontal: right; margin-top: 1; }
+.actions Button { margin-left: 1; }
+
+#topics-list {height: 8; }

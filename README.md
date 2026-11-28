@@ -2,56 +2,75 @@
 
 Lightweight, portable terminal application for robot network access.
 
-Product scope: DDS Access, TCP Access, Internet Access, Remote Shell and File Transfer.
-Runtime targets: Ubuntu 22.04 / 24.04, amd64 / arm64, Python 3.10 / 3.12,
-system OpenSSH, Textual 8.2.8 and the approved native backends.
+**Development candidate — not a qualified release.** DDS access, SSH TCP
+mapping, HTTP proxy, native Shell and SFTP are integrated with the real TUI.
+Transparent TCP (sshuttle) is disabled until its privilege and recovery gate
+passes. ARM64 hardware, robot-network qualification and original DDS build
+provenance remain pending.
 
-## Design and implementation
+## Run the portable directory
 
-Notion is the authoritative design and implementation plan:
+On Ubuntu with system Python 3.10–3.12, OpenSSH client and iproute2, extract
+the ZIP or copy the complete directory. No pip, uv or system installation
+is required on the target. Keep the files together.
 
-- [System Architecture & UX Design](https://app.notion.com/p/426da2b2a80f81609f9eda430d93ef82)
-- [Detailed Design](https://app.notion.com/p/426da2b2a80f817db7f0cc3c703df5d2)
-- [Development Plan](https://app.notion.com/p/426da2b2a80f81a4ad92fbe39c47309b)
+```bash
+cd network-bridge
+sha256sum -c SHA256SUMS
+./network-bridge
+```
+
+Use a real interactive terminal. Do not run the application as root merely
+to enable transparent access. Start with `/config save` to define the profile
+and topology, then `/connect` to select it. No access is started automatically.
+Use `/help` for the available commands and `/status` to inspect actual state.
+The feature rows open their corresponding operation forms.
+
+For SSH first use, verify the native host fingerprint using an independent
+trusted source. Credentials are handled by native OpenSSH, not stored in the
+profile. DDS Preview observes the configured LAN without forwarding; select
+exact Topic/Type pairs and explicitly confirm Access. `/disconnect` stops
+the session and `/exit` requests controlled shutdown. A cleanup warning is
+not a successful disconnect; keep the recovery evidence.
+
+## Development
+
+Authoritative documents:
+[Architecture & UX](https://app.notion.com/p/426da2b2a80f81609f9eda430d93ef82),
+[Detailed Design](https://app.notion.com/p/426da2b2a80f817db7f0cc3c703df5d2),
+[Development Plan](https://app.notion.com/p/426da2b2a80f81a4ad92fbe39c47309b).
 
 Baselines: NB-ARCH-20261128-R9, NB-DD-20261128-D6,
 NB-DEV-20261128-R5, NB-UI-20261128-R1.
 
-## Development
-
-Use uv to manage Python and project dependencies. The default development
-interpreter is Python 3.10; Python 3.12 compatibility remains required.
+In the source repository:
 
 ```bash
 uv sync --locked
-uv run --locked python -m network_bridge --help
-uv run --locked python -m network_bridge --version
+uv run --locked python -m network_bridge
+uv run --locked python -m unittest discover -s tests -v
 ./scripts/check.sh
 ```
 
-Read [Coding Standards](docs/coding-standards.md) and [AGENTS.md](AGENTS.md).
-Backend implementation is in progress. The configuration, process, SSH, TTY,
-resource ownership, DDS Router, native SSH mapping, HTTP proxy and SFTP modules
-are exercised by focused tests. The normal application entry remains deliberately
-unavailable until the backend gate S6-00 passes; there is no production TUI or
-release artifact yet. Transparent sshuttle mode requires the real ordinary-user
-privilege/reentry qualification before implementation can proceed.
+For source-mode DDS, place the two independently verified AppImages under
+`network_bridge/tools/ddsrouter/` (ignored by Git). Follow AGENTS.md and
+docs/coding-standards.md. Opt-in integration scripts require isolated lab
+fixtures; do not run them against live robot networks.
+
+## Build a portable candidate
+
+Commit reviewed first-party changes locally before assembling. The build
+uses uv.lock, accepts the independently reviewed DDS and license input
+directories, and optionally uses a locked wheel cache for offline assembly:
 
 ```bash
-python3.10 -m unittest discover -s tests -v
-python3.12 -m unittest discover -s tests -v
-./scripts/check.sh
+python3 scripts/build_release.py --output dist/candidate \
+  --routers /absolute/path/ddsrouter --licenses /absolute/path/licenses \
+  --wheels /absolute/path/wheels
 ```
 
-The opt-in integration scripts in `tests/integration_*.py` are for isolated lab
-containers only, not live robot networks. They use the existing fixed lab
-fixtures described in the development evidence in Notion. Do not run them
-against production systems.
-
-## Packaging
-
-The repository does not contain vendored dependencies, native binaries,
-third-party license copies, or generated releases. Native backends are
-acquired as needed for their implementation tasks. S7 assembles the
-portable release from the approved inputs and collects applicable licenses.
-The target machines do not need uv to run the eventual portable release.
+Output contains the portable directory and ZIP, the 11 locked pure-Python
+runtime dependencies, both DDS AppImages, license notices, manifest and
+SHA256SUMS. No third-party binaries or generated releases belong in Git.
+The manifest describes the source commit and candidate limitations; a
+successful assembly or checksum verification is not production qualification.
