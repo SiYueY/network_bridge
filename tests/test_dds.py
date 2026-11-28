@@ -1,11 +1,12 @@
 import json
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from network_bridge.dds.configuration import generate_configs
 from network_bridge.dds.discovery import MAX_LINE, Directory, parse_line, volatile_scope
 from network_bridge.dds.environment import render_environment
-from network_bridge.model import DdsIntent, OperationError, TopicRule
+from network_bridge.model import Builtin, DdsIntent, OperationError, TopicRule
 
 EVENT = b"New endpoint discovered: Endpoint{01.0f.23.d4.07.00.c0.0e.00.00.00.00|0.0.1.3;writer;Topic{rt/nb_lab/low_state;h10_w::msg::dds_::LowState_;TopicQoS{durability(Fuzzy{Level(SET) VOLATILE});depth(Fuzzy{Level(DEFAULT) 5000})}(payload::rtps::v0)};SpecificEndpointQoS{Partitions{};OwnershipStrength{0}};Active;lan}.\n"
 
@@ -102,3 +103,65 @@ class DdsTests(unittest.TestCase):
         directory.feed(EVENT.replace(b"VOLATILE", b"TRANSIENT_LOCAL"))
         self.assertFalse(volatile_scope(directory, allowed, frozenset({"lan"})))
         self.assertTrue(volatile_scope(directory, allowed, frozenset({"wan"})))
+
+    def test_native_configuration_variants(self):
+        rule = TopicRule("rt/state", "Type")
+        base = DdsIntent(
+            90, "192.0.2.1", bridge_wan_ip="198.51.100.1", local_wan_ip="198.51.100.2"
+        )
+        all_any = json.loads(
+            generate_configs("direct", replace(base, trigger="any")).local
+        )
+        self.assertEqual(all_any["specs"]["discovery-trigger"], "any")
+        self.assertNotIn("allowlist", all_any)
+        self.assertNotIn("blocklist", all_any)
+        block = json.loads(
+            generate_configs(
+                "direct",
+                replace(base, filtering="blocklist", blocklist=(TopicRule("rt/*"),)),
+            ).local
+        )
+        self.assertEqual(block["blocklist"], [{"name": "rt/*"}])
+        builtin = Builtin(
+            rule.name,
+            rule.type,
+            "reliable",
+            "transient_local",
+            2,
+            keyed=True,
+            partitions=False,
+            ownership=False,
+        )
+        policy = replace(
+            base,
+            filtering="allowlist",
+            allowlist=(rule,),
+            builtin_topics=(builtin,),
+            history_depth=16,
+            threads=2,
+        )
+        configs = generate_configs("bridged", policy)
+        local, bridge = json.loads(configs.local), json.loads(configs.bridge)
+        for key in ("allowlist", "builtin-topics", "topics", "specs"):
+            self.assertEqual(local[key], bridge[key])
+        self.assertEqual(
+            local["builtin-topics"], [{"name": "rt/state", "type": "Type"}]
+        )
+        self.assertEqual(
+            local["topics"][0]["qos"],
+            {
+                "reliability": True,
+                "durability": True,
+                "history-depth": 2,
+                "keyed": True,
+                "partitions": False,
+                "ownership": False,
+            },
+        )
+        self.assertEqual(local["specs"]["qos"], {"history-depth": 16})
+        self.assertEqual(local["specs"]["threads"], 2)
+        with self.assertRaises(OperationError):
+            generate_configs(
+                "direct",
+                replace(base, filtering="allowlist", allowlist=(rule,), reclaim=True),
+            )

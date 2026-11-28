@@ -158,6 +158,7 @@ class _Unit:
     management_work: Path | None = None
     spec: OperationSpec | None = None
     monitor: asyncio.Task | None = None
+    stopping: bool = False
 
 
 @dataclass
@@ -165,6 +166,13 @@ class _ActiveTask:
     request_id: str
     spec: TaskSpec
     task: asyncio.Task[OpResult]
+    completion: asyncio.Future[OpResult]
+    cancel_requested: bool = False
+
+    def cancel(self) -> None:
+        if not self.cancel_requested and not self.task.done():
+            self.cancel_requested = True
+            self.task.cancel()
 
 
 def _failure(
@@ -187,7 +195,7 @@ class Session:
         self._profile: Profile | None = None
         self._lock = asyncio.Lock()
         self._request: _Request | None = None
-        self._starting: asyncio.Task | None = None
+        self._starting: asyncio.Future[None] | None = None
         self._active_request: _Request | None = None
         self._units: dict[str, _Unit] = {}
         self._pending: list[OpResult] = []
@@ -427,6 +435,7 @@ class Session:
                 internet = self._units.get(spec.internet_unit)
                 if (
                     internet is None
+                    or internet.stopping
                     or not isinstance(internet.spec, InternetRequest)
                     or internet.spec.target != spec.target
                     or internet.spec.path != spec.path
@@ -468,7 +477,7 @@ class Session:
             session = self._id
             # Reserve the only mutation while awaiting actual facts.
             request = uuid4().hex
-            owner = asyncio.current_task()
+            owner = asyncio.get_running_loop().create_future()
             self._starting = owner
         try:
             facts = await self._facts(spec)
@@ -489,6 +498,8 @@ class Session:
             async with self._lock:
                 if self._starting is owner:
                     self._starting = None
+                if not owner.done():
+                    owner.set_result(None)
 
     def _expire(self, request_id: str) -> None:
         if self._request and self._request.prepared.request_id == request_id:
@@ -496,7 +507,13 @@ class Session:
 
     def _local_dds(self, unit_id: str) -> tuple[DirectAccess, DdsIntent]:
         unit = self._units.get(unit_id)
-        if unit is None or not isinstance(unit.spec, DdsSpec) or unit.spec.preview:
+        if (
+            unit is None
+            or unit.stopping
+            or any(entry.unit_id == unit_id for entry in self._pending)
+            or not isinstance(unit.spec, DdsSpec)
+            or unit.spec.preview
+        ):
             raise OperationError(ErrorCode.INVALID_SCOPE, "DDS Access must be active")
         handle = unit.handle
         local = handle.local if isinstance(handle, BridgedAccess) else handle
@@ -528,7 +545,11 @@ class Session:
                 port = None
                 if spec.internet_unit is not None:
                     unit = self._units.get(spec.internet_unit)
-                    if unit is None or not isinstance(unit.handle, InternetAccess):
+                    if (
+                        unit is None
+                        or unit.stopping
+                        or not isinstance(unit.handle, InternetAccess)
+                    ):
                         raise OperationError(
                             ErrorCode.INVALID_SCOPE, "Proxy unit no longer available"
                         )
@@ -626,9 +647,18 @@ class Session:
                         ErrorCode.BUSY, "TTY or file transfer already active"
                     )
             task = asyncio.create_task(self._execute_task(spec, unit_id))
-            self._tasks[unit_id] = _ActiveTask(prepared.request_id, spec, task)
+            self._tasks[unit_id] = _ActiveTask(
+                prepared.request_id,
+                spec,
+                task,
+                asyncio.get_running_loop().create_future(),
+            )
+            active = self._tasks[unit_id]
+            if self._starting is not None:
+                self._starting.set_result(None)
             self._starting = None
             self._active_request = None
+        result = None
         try:
             try:
                 result = await asyncio.shield(task)
@@ -652,6 +682,17 @@ class Session:
         finally:
             async with self._lock:
                 self._tasks.pop(unit_id, None)
+                if result is None:
+                    result = _failure(
+                        ErrorCode.INTERNAL_ERROR,
+                        "Task completion unknown",
+                        self._id,
+                        prepared.request_id,
+                        unit_id,
+                        Cleanup.PENDING,
+                    )
+                    self._pending.append(result)
+                active.completion.set_result(result)
 
     async def start(self, request_id: str, confirmation: Confirmation) -> OpResult:
         """Consume exactly one matching confirmation and commit only a live request."""
@@ -678,7 +719,7 @@ class Session:
                 )
             request.expiry.cancel()
             self._request = None
-            owner = asyncio.current_task()
+            owner = asyncio.get_running_loop().create_future()
             self._starting = owner
             self._active_request = request
         prepared = request.prepared
@@ -843,6 +884,8 @@ class Session:
                 if self._starting is owner:
                     self._starting = None
                     self._active_request = None
+                if not owner.done():
+                    owner.set_result(None)
 
     async def _monitor(self, unit_id: str) -> None:
         """Withdraw a concrete unit when its native owner or Bridge lease fails."""
@@ -913,18 +956,21 @@ class Session:
             if active and active.prepared.request_id == request_id:
                 active.canceled.set()
             for entry in self._tasks.values():
-                if entry.request_id == request_id and not entry.task.done():
-                    entry.task.cancel()
+                if entry.request_id == request_id:
+                    entry.cancel()
             return OpResult("Canceled", request_id, self._id)
 
     async def stop(self, unit_id: str) -> OpResult:
         async with self._lock:
             lock = self._stop_locks.get(unit_id)
+            unit = self._units.get(unit_id)
+            if unit is not None:
+                unit.stopping = True
             active = self._tasks.get(unit_id)
-            if active is not None and not active.task.done():
-                active.task.cancel()
+            if active is not None:
+                active.cancel()
             dependents = tuple(
-                entry.task
+                entry
                 for entry in self._tasks.values()
                 if (
                     isinstance(entry.spec, RemoteShellRequest)
@@ -935,23 +981,20 @@ class Session:
                     and entry.spec.dds_unit == unit_id
                 )
             )
-            for task in dependents:
-                task.cancel()
+            for entry in dependents:
+                entry.cancel()
         if active is not None:
-            try:
-                result = await asyncio.shield(active.task)
-            except asyncio.CancelledError:
-                result = _failure(ErrorCode.CANCELED, "Task canceled before execution")
-            return replace(
-                result,
-                request_id=active.request_id,
-                session_id=self._id,
-                unit_id=unit_id,
-            )
+            return await asyncio.shield(active.completion)
         if dependents:
-            await asyncio.gather(*dependents, return_exceptions=True)
+            await asyncio.gather(
+                *(asyncio.shield(entry.completion) for entry in dependents),
+                return_exceptions=True,
+            )
         if lock is None:
-            return OpResult("Stopped", session_id=self._id, unit_id=unit_id)
+            pending = next(
+                (result for result in self._pending if result.unit_id == unit_id), None
+            )
+            return pending or OpResult("Stopped", session_id=self._id, unit_id=unit_id)
         async with lock:
             unit = self._units.get(unit_id)
             if unit is None:
@@ -974,26 +1017,28 @@ class Session:
                             "Management directory retained",
                             cleanup=Cleanup.PENDING,
                         )
-            async with self._lock:
-                if result.cleanup is Cleanup.CONFIRMED:
-                    self._units.pop(unit_id, None)
-                    self._stop_locks.pop(unit_id, None)
-                else:
-                    self._pending.append(result)
-            return OpResult(
-                result.state,
+            result = replace(
+                result,
                 session_id=self._id,
                 unit_id=unit_id,
-                error_code=result.error_code,
                 message=result.message
                 or (
                     "Previously issued DDS environment is no longer valid"
                     if unit.kind == "dds"
                     else ""
                 ),
-                cleanup=result.cleanup,
-                retained_artifacts=result.retained_artifacts,
             )
+            async with self._lock:
+                self._pending[:] = [
+                    entry for entry in self._pending if entry.unit_id != unit_id
+                ]
+                if result.cleanup is Cleanup.CONFIRMED:
+                    self._units.pop(unit_id, None)
+                    self._stop_locks.pop(unit_id, None)
+                else:
+                    unit.stopping = False
+                    self._pending.append(result)
+            return result
 
     async def disconnect(self) -> OpResult:
         async with self._lock:
@@ -1003,13 +1048,16 @@ class Session:
             if active:
                 active.canceled.set()
             starting = self._starting
-            tasks = tuple(entry.task for entry in self._tasks.values())
-            for task in tasks:
-                task.cancel()
+            tasks = tuple(self._tasks.values())
+            for entry in tasks:
+                entry.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        if starting and starting is not asyncio.current_task():
-            await asyncio.gather(starting, return_exceptions=True)
+            await asyncio.gather(
+                *(asyncio.shield(entry.completion) for entry in tasks),
+                return_exceptions=True,
+            )
+        if starting is not None:
+            await asyncio.shield(starting)
         for uid in tuple(self._units):
             await self.stop(uid)
         async with self._lock:
@@ -1038,6 +1086,7 @@ class Session:
             else:
                 children = (handle.child,)
             healthy = all(child.process.returncode is None for child in children)
+            pending = any(entry.unit_id == uid for entry in self._pending)
             directory = (
                 handle.directory
                 if isinstance(handle, (DirectAccess, BridgedAccess))
@@ -1056,8 +1105,14 @@ class Session:
                 UnitSnapshot(
                     uid,
                     unit.kind,
-                    "Ready" if healthy else "Unknown",
-                    Cleanup.CONFIRMED if healthy else Cleanup.PENDING,
+                    "Stopping"
+                    if unit.stopping
+                    else "Ready"
+                    if healthy and not pending
+                    else "Unknown",
+                    Cleanup.CONFIRMED
+                    if healthy and not pending and not unit.stopping
+                    else Cleanup.PENDING,
                     directory.source_topics() if directory else (),
                     directory.incomplete if directory else None,
                     endpoint,

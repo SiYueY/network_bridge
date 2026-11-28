@@ -4,6 +4,7 @@ import asyncio
 import os
 import shlex
 import ssl
+import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -226,5 +227,82 @@ async def main():
             assert (await session.disconnect()).cleanup.value == "Confirmed"
 
 
+async def configuration_cases() -> None:
+    """Qualify generated Any, blocklist and Builtin settings with native Router."""
+    from network_bridge.dds.access import start_direct
+    from network_bridge.model import Builtin
+    from network_bridge.recovery import InstanceLock, RiskJournal
+
+    artifact = Path("/router/ddsrouter-2.3.0-humble-amd64.AppImage")
+    state = TopicRule("rt/nb_lab/low_state", "h10_w::msg::dds_::LowState_")
+    cmd = TopicRule("rt/nb_lab/low_cmd", "h10_w::msg::dds_::LowCmd_")
+    base = DdsIntent(90, "127.0.0.1", history_depth=16, threads=2)
+    cases = (
+        ("All/Any", replace(base, trigger="any"), (True, True)),
+        (
+            "Block state",
+            replace(base, filtering="blocklist", blocklist=(state,)),
+            (True, False),
+        ),
+        (
+            "Builtin",
+            replace(
+                base,
+                filtering="allowlist",
+                allowlist=(state, cmd),
+                builtin_topics=tuple(
+                    Builtin(rule.name, rule.type, "best_effort", "volatile", 2)
+                    for rule in (state, cmd)
+                ),
+            ),
+            (True, True),
+        ),
+    )
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        with InstanceLock(root / "state"):
+            journal = RiskJournal(root / "state")
+            for index, (label, policy, expected) in enumerate(cases):
+                access = await start_direct(
+                    policy,
+                    artifact,
+                    root,
+                    preview=False,
+                    source_isolated=True,
+                    budget_confirmed=True,
+                    journal=journal,
+                    unit_id=str(index),
+                )
+                try:
+                    loop = asyncio.get_running_loop()
+                    env = {**os.environ, "LD_LIBRARY_PATH": "/exact/lib"}
+                    results = await asyncio.gather(
+                        run(
+                            ("/probe/native", "A", "90", "127.0.0.1", "100", "3"),
+                            loop.time() + 6,
+                            env,
+                        ),
+                        run(
+                            ("/probe/native", "B", "42", "127.0.0.1", "100", "3"),
+                            loop.time() + 6,
+                            env,
+                        ),
+                    )
+                    for result, enabled in zip(results, expected, strict=True):
+                        line = result.stdout.decode().splitlines()[-1]
+                        print(label, line, flush=True)
+                        assert "bad=0 dup=0" in line, line
+                        assert result.returncode == (0 if enabled else 1), line
+                        if not enabled:
+                            assert "received=0 " in line, line
+                finally:
+                    stop = await access.stop()
+                    assert stop.cleanup.value == "Confirmed" and not journal.records, (
+                        stop
+                    )
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(
+        configuration_cases() if sys.argv[1:] == ["--configuration"] else main()
+    )
