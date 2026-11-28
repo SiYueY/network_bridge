@@ -15,7 +15,7 @@ These standards do not introduce runtime dependencies or new product features.
 | Line length | 88 preferred, formatter-managed | 88 preferred; do not break literal data |
 | Encoding | UTF-8, LF, final newline | UTF-8, LF, final newline |
 | Format | Ruff format, double quotes | shfmt -ln bash -i 2 -ci |
-| Lint | Ruff E4/E7/E9/F/I/B/UP | ShellCheck, bash -n |
+| Lint | Ruff E4/E7/E9/F/I/B/UP/ANN/LOG/G/RUF100 (ANN excludes tests) | ShellCheck, bash -n |
 
 English identifiers, comments, docstrings, UI strings, log messages and commit
 subjects are the default. Documentation may use Chinese. Comments explain
@@ -75,6 +75,62 @@ Do not add boilerplate comments or speculative abstractions.
   authentication, not config, process argv or repository.
 - No new dependency merely for convenience. Keep Python business logic
   testable without network side effects.
+
+### 2.4 Ownership, states and error boundaries
+
+- Persisted intent, prepared scope, live owner and immutable snapshot are distinct.
+  Session coordinates authorization and ownership; each native module verifies
+  and releases its own resources. UI code must not create native SSH configuration
+  or manage native processes. Do not introduce generic managers or protocols to
+  hide concrete ownership.
+- Use closed string-valued types for operation, unit, session, commit and
+  verification states. Keep serialized values compatible with the design.
+  Never infer cleanup success from business success, leader exit or a vanished
+  UI row. A late or failed startup must retain its concrete owner until actual
+  withdrawal is confirmed.
+- Validate actual destination and the content of a pinned SSH configuration,
+  not just the Host descriptor. Use one static validation rule at configuration
+  and runtime boundaries, then add separately observed dynamic facts.
+- Normalize expected native and input failures to OperationError. At Session
+  boundaries, return OpResult for expected business failure; an unexpected
+  exception must retain uncertain ownership and produce INTERNAL_ERROR or
+  CLEANUP_PENDING. Broad Exception catches are allowed at explicit cleanup and
+  reporting boundaries, not as generic control flow. Cancellation must remain
+  distinguishable from ordinary failure.
+- Name timeouts and limits where their units or semantics are otherwise unclear.
+  Prefer short cohesive functions and local domain names to mechanical LOC limits.
+  Document non-obvious ownership, locking, cancellation and commit points;
+  avoid repeating annotations or syntax in comments.
+
+### 2.5 Application diagnostics
+
+Use Python standard logging; no additional runtime dependency. Each module uses
+logging.getLogger(__name__). Configure only the network_bridge logger in the
+application entry point, under the instance lock. Default INFO; --debug enables
+DEBUG. Do not configure logging in a business module.
+
+| Level | Use |
+| --- | --- |
+| DEBUG | Bounded diagnostic details and request lifecycle |
+| INFO | Meaningful operation, unit, and application transitions |
+| WARNING | Expected failures, timeouts, incomplete evidence |
+| ERROR | Internal failure, failed or unconfirmed cleanup |
+| CRITICAL | A critical safety invariant cannot be maintained |
+
+Use lazy formatting with a stable English message and named correlation fields
+(session, request, unit, code, cleanup) where available. Report exception types
+and known error codes, not arbitrary exception text or raw argv. Never persist
+credentials, private key contents, SSH authentication streams, DDS business
+payloads, file contents or unrestricted native stdout/stderr. Native output
+buffers and the recovery journal have separate contracts; neither is a log.
+Do not log every poll, discovery sample or file chunk.
+
+The private XDG state directory contains logs/network-bridge.log and at most
+two rotated backups (2 MiB each, 0600 files, 0700 directory). Do not place logs
+inside the portable package or print diagnostics over the active TUI. A logging
+write failure must not emit a traceback over the native terminal; report the
+diagnostic storage problem after terminal restoration. Logs are diagnostic
+evidence, not authority to recover or signal a resource.
 
 ## 3. Bash
 

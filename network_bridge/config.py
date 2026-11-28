@@ -4,12 +4,11 @@ import json
 import os
 import re
 import stat
-import tempfile
 from dataclasses import fields, is_dataclass
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address
 from pathlib import Path
 from types import UnionType
-from typing import get_args, get_origin
+from typing import TypeVar, cast, get_args, get_origin
 
 from network_bridge.model import (
     Builtin,
@@ -22,8 +21,11 @@ from network_bridge.model import (
     Profile,
     TopicRule,
 )
+from network_bridge.recovery import atomic_private_write
+from network_bridge.transparent import scope_bounds
 
 MAX_BYTES = 1024 * 1024
+T = TypeVar("T")
 
 
 def _invalid(message: str) -> OperationError:
@@ -48,25 +50,32 @@ def _constant(value: str) -> None:
 
 
 def _string(value: str, limit: int = 1024) -> bool:
+    try:
+        length = len(value.encode("utf-8"))
+    except UnicodeError:
+        return False
     return (
         bool(value)
-        and len(value.encode("utf-8")) <= limit
+        and length <= limit
         and all(ord(c) >= 32 and not 127 <= ord(c) <= 159 for c in value)
     )
 
 
-def _decode(kind: type, value: object, name: str):
+def _decode(kind: type[T], value: object, name: str) -> T:
     origin, args = get_origin(kind), get_args(kind)
     if origin is UnionType:
         if value is None and type(None) in args:
-            return None
+            return cast(T, None)
         return _decode(next(t for t in args if t is not type(None)), value, name)
     if origin is tuple:
         if get_origin(args[0]) is tuple:
             _require(type(value) is dict and len(value) <= 64, f"Invalid {name}")
-            return tuple(
-                (_name(k), _decode(get_args(args[0])[1], v, name))
-                for k, v in value.items()
+            return cast(
+                T,
+                tuple(
+                    (_name(k), _decode(get_args(args[0])[1], v, name))
+                    for k, v in value.items()
+                ),
             )
         limit = {
             "allowlist": 1024,
@@ -76,7 +85,7 @@ def _decode(kind: type, value: object, name: str):
             "mappings": 16,
         }[name]
         _require(type(value) is list and len(value) <= limit, f"Invalid {name}")
-        return tuple(_decode(args[0], item, name) for item in value)
+        return cast(T, tuple(_decode(args[0], item, name) for item in value))
     if is_dataclass(kind):
         _require(type(value) is dict, f"Expected object: {name}")
         schema = {f.name: f.type for f in fields(kind)}
@@ -89,7 +98,7 @@ def _decode(kind: type, value: object, name: str):
     if kind is str:
         limit = 4096 if name in {"name", "type", "identity_file"} else 1024
         _require(_string(value, limit), f"Invalid string: {name}")
-    return value
+    return cast(T, value)
 
 
 def _name(value: str) -> str:
@@ -97,7 +106,7 @@ def _name(value: str) -> str:
     return value
 
 
-def _encode(value):
+def _encode(value: object) -> object:
     if is_dataclass(value):
         return {f.name: _encode(getattr(value, f.name)) for f in fields(value)}
     if isinstance(value, tuple):
@@ -106,7 +115,7 @@ def _encode(value):
 
 
 def _document(config: Config) -> dict:
-    result = _encode(config)
+    result = cast(dict[str, object], _encode(config))
     _require(
         len(dict(config.profiles)) == len(config.profiles), "Duplicate Profile name"
     )
@@ -115,7 +124,10 @@ def _document(config: Config) -> dict:
             len(dict(profile.remotes)) == len(profile.remotes), "Duplicate Remote name"
         )
     result["profiles"] = {
-        name: {**_encode(profile), "remotes": dict(_encode(profile.remotes))}
+        name: {
+            **cast(dict[str, object], _encode(profile)),
+            "remotes": dict(cast(list[tuple[str, object]], _encode(profile.remotes))),
+        }
         for name, profile in config.profiles
     }
     return result
@@ -226,28 +238,11 @@ def _profile(p: Profile) -> None:
             _require(p.tcp.ssh_target in {None, "bridge"}, "Invalid transparent entry")
         elif p.tcp.ssh_target is not None:
             _require(p.tcp.ssh_target != "bridge", "Invalid Direct entry")
-        for r in p.tcp.ranges:
+        for scope in p.tcp.ranges:
             try:
-                net = IPv4Network(r.cidr, strict=True)
-            except ValueError as exc:
-                raise _invalid("Invalid canonical IPv4 network") from exc
-            _require(
-                net.prefixlen > 0
-                and not net.overlaps(IPv4Network("224.0.0.0/4"))
-                and not net.overlaps(IPv4Network("255.255.255.255/32")),
-                "Unsupported range",
-            )
-            _port(r.first_port)
-            _port(r.last_port)
-            _require(
-                (r.first_port is None and r.last_port is None)
-                or (
-                    r.first_port is not None
-                    and r.last_port is not None
-                    and r.first_port <= r.last_port
-                ),
-                "Invalid port range",
-            )
+                scope_bounds(scope)
+            except OperationError as exc:
+                raise _invalid("Unsupported transparent range") from exc
         for m in p.tcp.mappings:
             target(m.ssh_target, True)
             _require(m.direction in {"local", "reverse"}, "Invalid mapping direction")
@@ -290,22 +285,6 @@ def _parse(raw: dict) -> Config:
 def validate(config: Config) -> Config:
     """Validate programmatic intent with the same rules as persisted JSON."""
     return _parse(_document(config))
-
-
-def _private_directory(path: Path) -> None:
-    # Reject symlink components, but do not require ancestors such as /tmp to be private.
-    _require(path.is_absolute(), "Config path must be absolute")
-    for ancestor in reversed(path.parents):
-        if ancestor.exists() or ancestor.is_symlink():
-            _require(not ancestor.is_symlink(), "Symlink in config path")
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    st = path.lstat()
-    _require(
-        stat.S_ISDIR(st.st_mode)
-        and st.st_uid == os.getuid()
-        and not st.st_mode & 0o077,
-        "Config directory must be private",
-    )
 
 
 def _check_file(path: Path) -> None:
@@ -367,20 +346,7 @@ def save(path: Path, config: Config) -> None:
         json.dumps(_document(validate(config)), indent=2, ensure_ascii=False) + "\n"
     ).encode("utf-8")
     _require(len(data) <= MAX_BYTES, "Config too large")
-    _private_directory(path.parent)
-    _check_file(path)
-    fd, temp = tempfile.mkstemp(prefix=".config-", dir=path.parent)
     try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp, path)
-        directory = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
+        atomic_private_write(path, data)
+    except (OSError, OperationError) as exc:
+        raise _invalid("Cannot persist private configuration") from exc

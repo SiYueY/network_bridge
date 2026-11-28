@@ -1,6 +1,7 @@
 """Owned non-interactive subprocesses with bounded output and termination."""
 
 import asyncio
+import logging
 import os
 import signal
 import sys
@@ -9,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from network_bridge.model import Cleanup, ErrorCode, OperationError, OpResult
+
+logger = logging.getLogger(__name__)
 
 OUTPUT_LIMIT = 64 * 1024
 LINE_LIMIT = 1000
@@ -22,7 +25,8 @@ class Child:
     stdout: bytearray = field(default_factory=bytearray)
     stderr: bytearray = field(default_factory=bytearray)
     truncated: bool = False
-    drains: tuple[asyncio.Task, ...] = ()
+    output_failed: bool = False
+    drains: tuple[asyncio.Task[None], ...] = ()
     stop_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -34,7 +38,13 @@ async def _drain(
 ) -> None:
     while chunk := await stream.read(8192):
         if consumer is not None:
-            consumer(chunk)
+            try:
+                consumer(chunk)
+            except Exception as exc:
+                # Continue draining so a parser failure cannot block the native child.
+                child.output_failed = True
+                logger.error("Native output consumer failed: %s", type(exc).__name__)
+                consumer = None
         tail.extend(chunk)
         if len(tail) > OUTPUT_LIMIT:
             del tail[:-OUTPUT_LIMIT]
@@ -44,7 +54,11 @@ async def _drain(
             tail[:] = b"\n".join(lines[-(LINE_LIMIT + 1) :])
             child.truncated = True
     if consumer is not None:
-        consumer(b"")
+        try:
+            consumer(b"")
+        except Exception as exc:
+            child.output_failed = True
+            logger.error("Native output finalization failed: %s", type(exc).__name__)
 
 
 def _own(
@@ -194,6 +208,16 @@ async def terminate(child: Child, deadline: float) -> OpResult:
                 max(0, deadline - loop.time()),
             )
         except (asyncio.TimeoutError, OSError):
+            logger.warning(
+                "Native process or pipe cleanup unconfirmed pid=%d", process.pid
+            )
+            return _pending()
+        except Exception as exc:
+            logger.error(
+                "Native drain cleanup failed pid=%d error=%s",
+                process.pid,
+                type(exc).__name__,
+            )
             return _pending()
         while group_exists(process.pid) and loop.time() < deadline:
             await asyncio.sleep(0.05)
@@ -246,7 +270,7 @@ async def run(
             child.process.returncode,
             bytes(child.stdout),
             bytes(child.stderr),
-            truncated=child.truncated,
+            truncated=child.truncated or child.output_failed,
         )
     except asyncio.TimeoutError:
         result = await terminate(child, loop.time() + 7)
@@ -257,7 +281,7 @@ async def run(
             bytes(child.stdout),
             bytes(child.stderr),
             True,
-            child.truncated,
+            child.truncated or child.output_failed,
         )
     except BaseException:
         result = await terminate(child, loop.time() + 7)

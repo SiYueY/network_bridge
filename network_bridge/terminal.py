@@ -9,6 +9,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from network_bridge.model import ErrorCode, OperationError
+from network_bridge.process import group_exists
+
+_STOPPED_STATUS_OFFSET = 256
+_REAP_POLL_SECONDS = 0.02
 
 
 def _foreground(fd: int, group: int) -> None:
@@ -24,11 +28,11 @@ async def _reap(pid: int, deadline: float) -> int | None:
         found, status = os.waitpid(pid, os.WNOHANG | os.WUNTRACED)
         if found:
             if os.WIFSTOPPED(status):
-                return -os.WSTOPSIG(status) - 256
+                return -os.WSTOPSIG(status) - _STOPPED_STATUS_OFFSET
             return os.waitstatus_to_exitcode(status)
         if asyncio.get_running_loop().time() >= deadline:
             return None
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(_REAP_POLL_SECONDS)
 
 
 async def _stop(pid: int) -> None:
@@ -40,14 +44,18 @@ async def _stop(pid: int) -> None:
             pass
     loop = asyncio.get_running_loop()
     status = await _reap(pid, loop.time() + 3)
-    if status is None or status < -256:
+    if status is None or status < -_STOPPED_STATUS_OFFSET:
         try:
             os.killpg(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         status = await _reap(pid, loop.time() + 2)
-        if status is None or status < -256:
+        if status is None or status < -_STOPPED_STATUS_OFFSET:
             raise OperationError(ErrorCode.CLEANUP_PENDING, "TTY child not reaped")
+    if group_exists(pid):
+        raise OperationError(
+            ErrorCode.CLEANUP_PENDING, "TTY process group still exists"
+        )
 
 
 class Terminal:
@@ -157,15 +165,19 @@ class Terminal:
                 status = await _reap(pid, loop.time() + 0.1)
                 if status is None:
                     continue
-                if status >= -256:
-                    pid = None
+                if status >= -_STOPPED_STATUS_OFFSET:
+                    finished_pid, pid = pid, None
+                    if group_exists(finished_pid):
+                        raise OperationError(
+                            ErrorCode.CLEANUP_PENDING, "TTY process group still exists"
+                        )
                     return status
-                if status == -256 - signal.SIGTTIN and not resumed:
+                if status == -_STOPPED_STATUS_OFFSET - signal.SIGTTIN and not resumed:
                     resumed = True
                     os.killpg(pid, signal.SIGCONT)
                     continue
-                await _stop(pid)
-                pid = None
+                stopped_pid, pid = pid, None
+                await _stop(stopped_pid)
                 return -signal.SIGTSTP
         finally:
             try:

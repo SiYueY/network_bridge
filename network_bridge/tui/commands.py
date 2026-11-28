@@ -8,7 +8,7 @@ COMMANDS = {
     "/dds": "preview / start / stop / topics / env",
     "/tcp": "add / remove / list; transparent unavailable",
     "/internet": "start / stop / uri",
-    "/shell": "target / local",
+    "/shell": "target / local / external",
     "/files": "target",
     "/upload": "Verified single file upload",
     "/download": "Verified single file download",
@@ -23,6 +23,21 @@ def parse(text: str) -> tuple[str, ...]:
     args = tuple(shlex.split(text))
     if not args or args[0] not in COMMANDS:
         raise ValueError("Use /help for supported commands; input is not a shell.")
+    command, rest = args[0], args[1:]
+    choices = {
+        "/config": {"list": 0, "save": 1, "load": 1, "delete": 1},
+        "/dds": {"preview": 0, "start": 0, "stop": 0, "topics": 0, "env": 0},
+        "/tcp": {"add": 0, "remove": 1, "stop": 1, "list": 0, "start": 0},
+        "/internet": {"start": 0, "stop": 0, "uri": 0},
+    }
+    if command in choices and rest:
+        maximum = choices[command].get(rest[0])
+        if maximum is None or len(rest) - 1 > maximum:
+            raise ValueError(f"Invalid subcommand or arguments for {command}")
+    elif command not in choices:
+        maximum = 1 if command in {"/connect", "/shell", "/files"} else 0
+        if len(rest) > maximum:
+            raise ValueError(f"Unexpected arguments for {command}")
     return args
 
 

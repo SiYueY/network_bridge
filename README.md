@@ -20,6 +20,8 @@ sha256sum -c SHA256SUMS
 ./network-bridge
 ```
 
+Use `./network-bridge --debug` for additional first-party diagnostics.
+Logs are private, rotated files under the XDG state directory (default `~/.local/state/network-bridge/logs/`).
 Use a real interactive terminal. Do not run the application as root merely
 to enable transparent access. Start with `/config save` to define the profile
 and topology, then `/connect` to select it. No access is started automatically.

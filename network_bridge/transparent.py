@@ -21,7 +21,8 @@ class ScopeFacts:
     routes: tuple[str, ...] = ()
 
 
-def _bounds(scope: Range) -> tuple[IPv4Network, int, int]:
+def scope_bounds(scope: Range) -> tuple[IPv4Network, int, int]:
+    """Validate the supported static IPv4 scope and normalize its ports."""
     try:
         net = IPv4Network(scope.cidr, strict=True)
     except ValueError as exc:
@@ -46,8 +47,8 @@ def _bounds(scope: Range) -> tuple[IPv4Network, int, int]:
 
 
 def overlaps(left: Range, right: Range) -> bool:
-    a, lo, hi = _bounds(left)
-    b, other_lo, other_hi = _bounds(right)
+    a, lo, hi = scope_bounds(left)
+    b, other_lo, other_hi = scope_bounds(right)
     return a.overlaps(b) and lo <= other_hi and other_lo <= hi
 
 
@@ -59,7 +60,7 @@ def classify_scope(
     routes: list[dict],
 ) -> ScopeFacts:
     """Check finite route partitions, never infer a service identity from routing."""
-    net, _, _ = _bounds(scope)
+    net, _, _ = scope_bounds(scope)
     if any(IPv4Address(address) in net for address in protected):
         return ScopeFacts("Conflict", "Scope contains a protected address")
     if any(overlaps(scope, item) for item in occupied):

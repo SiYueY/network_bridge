@@ -1,10 +1,13 @@
 """Version-specific bounded DDS Router Echo directory."""
 
+import logging
 import re
 from dataclasses import dataclass
 from time import monotonic
 
 from network_bridge.model import ErrorCode, OperationError
+
+logger = logging.getLogger(__name__)
 
 MAX_LINE = 64 * 1024
 MAX_ENDPOINTS = 10000
@@ -16,6 +19,8 @@ _QOS = re.compile(r"([a-zA-Z_]+)\(Fuzzy\{Level\(([A-Z_]+)\) ([^{};]+)\}\)")
 
 @dataclass(frozen=True)
 class DiscoveryEvent:
+    """One validated native endpoint observation, including raw topic and QoS."""
+
     added: bool
     guid: str
     kind: str
@@ -115,9 +120,15 @@ class Directory:
         self._buffer = bytearray()
         self._discard = False
 
-    def feed(self, data: bytes) -> None:
-        if not data:
+    def _mark_incomplete(self) -> None:
+        if not self.incomplete:
+            logger.warning("DDS discovery integrity lost")
             self.incomplete = True
+
+    def feed(self, data: bytes) -> None:
+        """Consume every complete LF-delimited record; EOF invalidates the directory."""
+        if not data:
+            self.incomplete = True  # Normal EOF also invalidates prior observations.
             return
         for piece in data.splitlines(keepends=True):
             # splitlines recognizes non-LF separators; only LF ends a native record.
@@ -129,7 +140,7 @@ class Directory:
             if len(self._buffer) + len(piece) > MAX_LINE:
                 self._buffer.clear()
                 self._discard = True
-                self.incomplete = True
+                self._mark_incomplete()
             else:
                 self._buffer.extend(piece)
         if end:
@@ -154,7 +165,7 @@ class Directory:
                 raise _invalid()
             self.last_event = monotonic()
         except OperationError:
-            self.incomplete = True
+            self._mark_incomplete()
 
     def source_topics(self) -> tuple[tuple[str, str], ...]:
         return tuple(

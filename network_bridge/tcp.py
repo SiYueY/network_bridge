@@ -1,6 +1,7 @@
 """Independent native SSH forwarding transports."""
 
 import asyncio
+import logging
 import re
 import tempfile
 from dataclasses import dataclass, replace
@@ -8,7 +9,7 @@ from ipaddress import IPv4Address
 from pathlib import Path
 
 from network_bridge.model import Cleanup, ErrorCode, OperationError, OpResult
-from network_bridge.process import Child, run, spawn
+from network_bridge.process import Child, CommandResult, run, spawn
 from network_bridge.recovery import private_directory
 from network_bridge.ssh import (
     SSH,
@@ -21,9 +22,13 @@ from network_bridge.ssh import (
 )
 from network_bridge.terminal import Terminal
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class ForwardSpec:
+    """Explicit direction, loopback port and destination authorization."""
+
     direction: str
     listen_port: int
     destination_host: str
@@ -33,6 +38,8 @@ class ForwardSpec:
 
 @dataclass
 class Forward:
+    """A dedicated native SSH forwarding owner; stop verifies listener withdrawal."""
+
     child: Child
     path: SshPath
     master: SshPath
@@ -59,8 +66,10 @@ class Forward:
             try:
                 await _forward_control(self.master, self.spec, "cancel")
                 self.listener_released = not await _listening(self.master, self.spec)
-            except (OSError, OperationError):
-                pass
+            except (OSError, OperationError) as exc:
+                logger.warning(
+                    "Reverse listener withdrawal unverified: %s", type(exc).__name__
+                )
         result = await release_management(ManagementHandle(self.master, self.child))
         if result.cleanup is not Cleanup.CONFIRMED:
             return result
@@ -127,7 +136,9 @@ async def _listening(path: SshPath, spec: ForwardSpec, pid: int | None = None) -
     return _loopback_listener(result.stdout, spec.listen_port, pid)
 
 
-async def _forward_control(master: SshPath, spec: ForwardSpec, action: str):
+async def _forward_control(
+    master: SshPath, spec: ForwardSpec, action: str
+) -> CommandResult:
     option = "-L" if spec.direction == "local" else "-R"
     mapping = f"127.0.0.1:{spec.listen_port}:{IPv4Address(spec.destination_host)}:{spec.destination_port}"
     return await run(
@@ -218,7 +229,12 @@ async def start_forward(
         or not 1 <= spec.destination_port <= 65535
     ):
         raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid forwarding scope")
-    address = str(IPv4Address(spec.destination_host))
+    try:
+        address = str(IPv4Address(spec.destination_host))
+    except ValueError as exc:
+        raise OperationError(
+            ErrorCode.INVALID_SCOPE, "Invalid destination IPv4 address"
+        ) from exc
     if path.control is not None:
         raise OperationError(
             ErrorCode.INVALID_SCOPE, "Forward requires independent transport"

@@ -130,6 +130,8 @@ def _clean_work(work: Path) -> None:
 
 @dataclass
 class DirectAccess:
+    """Own a local Router group, discovery directory and private runtime files."""
+
     child: Child
     directory: Directory
     work: Path

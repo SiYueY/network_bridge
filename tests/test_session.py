@@ -100,7 +100,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             )
 
             class Owner:
-                child = SimpleNamespace(process=SimpleNamespace(returncode=None))
+                child = SimpleNamespace(
+                    process=SimpleNamespace(returncode=None), output_failed=False
+                )
                 calls = 0
 
                 async def stop(self):

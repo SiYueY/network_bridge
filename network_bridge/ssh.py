@@ -1,10 +1,13 @@
 """Pinned native OpenSSH paths; no implicit config or connection fallback."""
 
 import asyncio
+import hashlib
+import logging
 import os
 import re
 import shlex
 import signal
+import socket
 import stat
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -12,10 +15,19 @@ from dataclasses import dataclass, replace
 from ipaddress import IPv4Address
 from pathlib import Path
 
-from network_bridge.model import Cleanup, ErrorCode, Host, OperationError, OpResult
+from network_bridge.model import (
+    Cleanup,
+    ErrorCode,
+    Host,
+    OperationError,
+    OpResult,
+    Profile,
+)
 from network_bridge.process import Child, CommandResult, run, spawn, terminate
 from network_bridge.recovery import atomic_private_write, private_directory
 from network_bridge.terminal import Terminal
+
+logger = logging.getLogger(__name__)
 
 SSH = "/usr/bin/ssh"
 SFTP = "/usr/bin/sftp"
@@ -23,6 +35,8 @@ SFTP = "/usr/bin/sftp"
 
 @dataclass(frozen=True)
 class SshPath:
+    """Pinned native configuration, target identity and optional owned Bridge entry."""
+
     config: Path
     alias: str
     control: Path | None = None
@@ -31,6 +45,7 @@ class SshPath:
     entry_address: str | None = None
     host_key: str | None = None
     known_hosts: Path | None = None
+    jump: "SshPath | None" = None
 
 
 def _safe_path(path: Path) -> str:
@@ -52,15 +67,15 @@ def _validate_alias(alias: str) -> None:
         raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid internal SSH alias")
 
 
-def write_config(
+def _render_config(
     path: Path,
     alias: str,
     host: Host,
     address: str,
     known_hosts: Path,
     jump: SshPath | None = None,
-) -> SshPath:
-    """Pin the already selected address and the original trust identity."""
+) -> bytes:
+    """Render only the fixed, explicit OpenSSH configuration grammar."""
     _validate_alias(alias)
     if (
         not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", host.host)
@@ -115,7 +130,21 @@ def write_config(
             jump.alias,
         ]
         lines.append("  ProxyCommand " + shlex.join(tokens))
-    atomic_private_write(path, ("\n".join(lines) + "\n").encode())
+    return ("\n".join(lines) + "\n").encode()
+
+
+def write_config(
+    path: Path,
+    alias: str,
+    host: Host,
+    address: str,
+    known_hosts: Path,
+    jump: SshPath | None = None,
+) -> SshPath:
+    """Pin the actual destination and its original trust identity."""
+    atomic_private_write(
+        path, _render_config(path, alias, host, address, known_hosts, jump)
+    )
     return SshPath(
         path,
         alias,
@@ -125,7 +154,77 @@ def write_config(
         if jump
         else str(IPv4Address(address)),
         known_hosts=known_hosts,
+        jump=jump,
     )
+
+
+def verify_pinned_config(path: SshPath) -> None:
+    """Reject a changed native config even when its metadata still matches."""
+    if path.host is None or path.address is None or path.known_hosts is None:
+        raise OperationError(
+            ErrorCode.IDENTITY_MISMATCH, "SSH path metadata incomplete"
+        )
+    expected = _render_config(
+        path.config, path.alias, path.host, path.address, path.known_hosts, path.jump
+    )
+    try:
+        fd = os.open(path.config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+            ):
+                raise OperationError(
+                    ErrorCode.PATH_UNSAFE, "Unsafe pinned SSH configuration"
+                )
+            actual = stream.read(len(expected) + 1)
+    except OSError as exc:
+        raise OperationError(
+            ErrorCode.PATH_UNSAFE, "SSH configuration unavailable"
+        ) from exc
+    if actual != expected:
+        raise OperationError(
+            ErrorCode.IDENTITY_MISMATCH, "SSH configuration differs from pinned scope"
+        )
+
+
+def ssh_identity_facts(path: SshPath) -> tuple[str, str]:
+    """Hash the exact pinned config and trusted known_hosts without following links."""
+    if path.known_hosts is None:
+        raise OperationError(ErrorCode.HOST_KEY_UNTRUSTED, "SSH trust path unavailable")
+    hashes: list[str] = []
+    for item, private in ((path.config, True), (path.known_hosts, False)):
+        try:
+            if any(parent.is_symlink() for parent in item.parents):
+                raise OperationError(
+                    ErrorCode.PATH_UNSAFE, "Untrusted SSH identity path"
+                )
+            fd = os.open(item, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid()
+                    or info.st_mode & (0o077 if private else 0o022)
+                    or info.st_size > 1024 * 1024
+                ):
+                    raise OperationError(
+                        ErrorCode.PATH_UNSAFE, "Untrusted SSH identity file"
+                    )
+                data = stream.read(1024 * 1024 + 1)
+                if len(data) > 1024 * 1024:
+                    raise OperationError(
+                        ErrorCode.PATH_UNSAFE, "SSH identity file exceeds limit"
+                    )
+                hashes.append(hashlib.sha256(data).hexdigest())
+        except OSError as exc:
+            raise OperationError(
+                ErrorCode.HOST_KEY_UNTRUSTED, "SSH identity file unavailable"
+            ) from exc
+    verify_pinned_config(path)
+    return hashes[0], hashes[1]
 
 
 def build_argv(
@@ -148,6 +247,7 @@ def build_argv(
             raise OperationError(ErrorCode.PATH_UNSAFE, "Untrusted private SSH config")
     except OSError as exc:
         raise OperationError(ErrorCode.PATH_UNSAFE, "SSH config unavailable") from exc
+    verify_pinned_config(path)
     if mode not in {"command", "shell", "sftp", "forward", "master"}:
         raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid SSH mode")
     if trust and (batch or mode not in {"shell", "sftp"} or path.control is not None):
@@ -246,6 +346,8 @@ def external_shell_command(path: SshPath, bridge: SshPath | None = None) -> str:
 
 @dataclass
 class ManagementHandle:
+    """The creating owner holds this actual OpenSSH master and its control socket."""
+
     path: SshPath
     child: Child
 
@@ -374,7 +476,7 @@ async def release_management(handle: ManagementHandle) -> OpResult:
                 except asyncio.TimeoutError:
                     pass
         except (OSError, OperationError):
-            pass
+            logger.warning("Graceful SSH close failed; terminating owned transport")
     result = await terminate(child, loop.time() + 7)
     if handle.path.control.exists() or handle.path.control.is_symlink():
         return OpResult(
@@ -399,3 +501,58 @@ async def run_checked(
             "Remote command failed",
         )
     return result
+
+
+async def resolve_address(host: Host) -> str:
+    """Resolve an explicit SSH host, refusing an ambiguous IPv4 selection."""
+    try:
+        return str(IPv4Address(host.host))
+    except ValueError:
+        try:
+            rows = await asyncio.wait_for(
+                asyncio.get_running_loop().getaddrinfo(
+                    host.host, host.port, family=socket.AF_INET, type=socket.SOCK_STREAM
+                ),
+                5,
+            )
+        except (OSError, asyncio.TimeoutError) as exc:
+            raise OperationError(
+                ErrorCode.PATH_UNKNOWN, "SSH host resolution failed"
+            ) from exc
+        addresses = {row[4][0] for row in rows}
+        if len(addresses) != 1:
+            raise OperationError(
+                ErrorCode.PATH_UNKNOWN, "Select a unique SSH IPv4 address"
+            ) from None
+        return addresses.pop()
+
+
+async def target_paths(
+    profile: Profile,
+    target: str,
+    runtime: Path,
+    known_hosts: Path,
+) -> tuple[SshPath, SshPath | None]:
+    """Create private pinned paths for one selected target and its optional entry."""
+    remote = dict(profile.remotes).get(target)
+    if target != "bridge" and (remote is None or remote.ssh is None):
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Target has no SSH endpoint")
+    if target == "bridge" and profile.bridge is None:
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Profile has no Bridge")
+    if not known_hosts.exists() and not known_hosts.is_symlink():
+        atomic_private_write(known_hosts, b"")
+
+    def create(name: str, host: Host, address: str) -> SshPath:
+        token = hashlib.sha256(repr((name, host, address)).encode()).hexdigest()[:16]
+        return write_config(
+            runtime / f"{token}.conf", "nb-" + token, host, address, known_hosts
+        )
+
+    bridge = (
+        create("bridge", profile.bridge, await resolve_address(profile.bridge))
+        if profile.bridge
+        else None
+    )
+    if target == "bridge":
+        return bridge, None
+    return create(target, remote.ssh, remote.address), bridge

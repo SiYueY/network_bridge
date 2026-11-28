@@ -1,7 +1,7 @@
 """Small operation coordinator; concrete native owners retain their resources."""
 
 import asyncio
-import hashlib
+import logging
 import os
 import platform
 import stat
@@ -10,18 +10,22 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 
-from network_bridge.config import validate
+from network_bridge.config import validate, validate_dds
 from network_bridge.dds.access import DirectAccess, start_direct, verify_artifact
-from network_bridge.dds.bridge import BridgedAccess, start_bridged
+from network_bridge.dds.bridge import (
+    BridgedAccess,
+    inspect_bridge_artifact,
+    inspect_dds_path,
+    start_bridged,
+)
 from network_bridge.dds.discovery import DiscoveryEvent, volatile_scope
 from network_bridge.dds.environment import child_environment, write_environment
 from network_bridge.files import (
     ResumeSlot,
     TransferSpec,
     discard_partial,
-    download,
     open_native,
-    upload,
+    run_managed_transfer,
 )
 from network_bridge.internet import InternetAccess, InternetSpec, start_internet
 from network_bridge.model import (
@@ -32,8 +36,10 @@ from network_bridge.model import (
     OperationError,
     OpResult,
     Profile,
+    SessionState,
+    UnitState,
 )
-from network_bridge.network import addresses, parse_addresses, parse_route, route_to
+from network_bridge.network import route_to
 from network_bridge.recovery import RiskJournal, private_directory
 from network_bridge.shell import open_local, open_remote
 from network_bridge.ssh import (
@@ -41,11 +47,14 @@ from network_bridge.ssh import (
     SshPath,
     acquire_management,
     release_management,
-    run_checked,
+    resolve_address,
+    ssh_identity_facts,
     write_config,
 )
 from network_bridge.tcp import Forward, ForwardSpec, start_forward
 from network_bridge.terminal import Terminal
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -145,9 +154,11 @@ class Confirmation:
 
 @dataclass(frozen=True)
 class UnitSnapshot:
+    """Immutable observed view, with no resource ownership."""
+
     unit_id: str
     kind: str
-    state: str
+    state: UnitState
     cleanup: Cleanup
     topics: tuple[tuple[str, str], ...] = ()
     discovery_incomplete: bool | None = None
@@ -162,7 +173,7 @@ class UnitSnapshot:
 class SessionSnapshot:
     session_id: str
     profile: Profile | None
-    state: str
+    state: SessionState
     units: tuple[UnitSnapshot, ...]
     pending: tuple[OpResult, ...]
     last_failure: OpResult | None = None
@@ -170,6 +181,8 @@ class SessionSnapshot:
 
 @dataclass
 class _Request:
+    """One prepared confirmation owns only its temporary management transport."""
+
     prepared: PreparedOperation
     expiry: asyncio.TimerHandle
     canceled: asyncio.Event = field(default_factory=asyncio.Event)
@@ -180,18 +193,22 @@ class _Request:
 
 @dataclass
 class _Unit:
+    """Committed or retained owner; stop is serialized by its unit lock."""
+
     kind: str
     handle: DirectAccess | BridgedAccess | Forward | InternetAccess
     management: ManagementHandle | None = None
     management_work: Path | None = None
     spec: OperationSpec | None = None
-    monitor: asyncio.Task | None = None
+    monitor: asyncio.Task[None] | None = None
     stopping: bool = False
-    path_facts: tuple = ()
+    path_facts: tuple[str, ...] = ()
 
 
 @dataclass
 class _ActiveTask:
+    """Finite native task and completion independent of the calling worker."""
+
     request_id: str
     spec: TaskSpec
     task: asyncio.Task[OpResult]
@@ -224,9 +241,11 @@ class Session:
         self._profile: Profile | None = None
         self._lock = asyncio.Lock()
         self._request: _Request | None = None
-        self._retiring: asyncio.Task | None = None
+        self._retiring: asyncio.Task[OpResult] | None = None
         self._starting: asyncio.Future[None] | None = None
         self._active_request: _Request | None = None
+        self._preparing_id: str | None = None
+        self._prepare_canceled = False
         self._units: dict[str, _Unit] = {}
         self._pending: list[OpResult] = []
         self._stopping = False
@@ -238,6 +257,7 @@ class Session:
         self._resume_request: ManagedFileRequest | None = None
 
     async def select(self, profile: Profile) -> OpResult:
+        """Select validated intent without replacing live resource identities."""
         try:
             validated = validate(Config(1, (("selected", profile),))).profiles[0][1]
         except OperationError as exc:
@@ -297,7 +317,12 @@ class Session:
                 cleanup = (await release_management(management)).cleanup
             if cleanup is Cleanup.CONFIRMED:
                 self._remove_management_work(work)
-        except (OSError, OperationError):
+        except Exception as exc:
+            logger.error(
+                "Prepared transport cleanup failed request=%s error=%s",
+                request,
+                type(exc).__name__,
+            )
             cleanup = Cleanup.PENDING
         if cleanup is not Cleanup.CONFIRMED:
             result = replace(
@@ -332,7 +357,7 @@ class Session:
                 )
                 self._retiring = task
 
-                def retired(done):
+                def retired(done: asyncio.Task[OpResult]) -> None:
                     if self._retiring is done:
                         self._retiring = None
 
@@ -358,29 +383,17 @@ class Session:
             raise OperationError(
                 ErrorCode.IDENTITY_MISMATCH, "SSH path is not bound to selected target"
             )
-        if path.known_hosts is None:
+        # A valid Host descriptor is not sufficient: bind the actual destination.
+        if remote is not None and target != "bridge":
+            allowed = {remote.address}
+        else:
+            allowed = {await resolve_address(expected)}
+        if path.address not in allowed:
             raise OperationError(
-                ErrorCode.HOST_KEY_UNTRUSTED, "SSH trust path unavailable"
+                ErrorCode.IDENTITY_MISMATCH,
+                "SSH destination differs from selected target",
             )
-        facts = []
-        for item, private in ((path.config, True), (path.known_hosts, False)):
-            try:
-                info = item.lstat()
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != os.getuid()
-                    or info.st_mode & (0o077 if private else 0o022)
-                    or any(p.is_symlink() for p in item.parents)
-                    or info.st_size > 1024 * 1024
-                ):
-                    raise OperationError(
-                        ErrorCode.PATH_UNSAFE, "Untrusted SSH identity file"
-                    )
-                facts.append(hashlib.sha256(item.read_bytes()).hexdigest())
-            except OSError as exc:
-                raise OperationError(
-                    ErrorCode.HOST_KEY_UNTRUSTED, "SSH identity file unavailable"
-                ) from exc
+        facts = ssh_identity_facts(path)
         route = await route_to(path.entry_address)
         return (
             target,
@@ -395,189 +408,139 @@ class Session:
     async def _facts(
         self, spec: OperationSpec, actual_path: SshPath | None = None
     ) -> tuple[str, ...]:
+        """Inspect the effective scope through the appropriate concrete capability."""
         if isinstance(spec, DdsSpec):
-            if spec.policy.reclaim and not spec.preview and not spec.stable_volatile:
-                raise OperationError(
-                    ErrorCode.CONFIRMATION_REQUIRED,
-                    "Reclaim requires confirmed stable volatile QoS",
-                )
-            if self._profile is None:
-                raise OperationError(ErrorCode.INVALID_SCOPE, "Select a profile")
-            digest = await asyncio.to_thread(
-                verify_artifact, spec.artifact, platform.machine()
-            )
-            if self._profile.topology == "bridged":
-                if spec.bridge_path is None or spec.bridge_artifact is None:
-                    raise OperationError(
-                        ErrorCode.INVALID_SCOPE, "Missing authenticated Bridge path"
-                    )
-                identity = await self._ssh_facts(spec.bridge_path, "bridge")
-                loop = asyncio.get_running_loop()
-                remote = await run_checked(
-                    spec.bridge_path,
-                    ("/usr/sbin/ip", "-j", "-4", "address", "show"),
-                    loop.time() + 5,
-                )
-                remote_facts = parse_addresses(remote.stdout)
-                wanted = {spec.policy.lan_interface}
-                if not spec.preview:
-                    wanted.add(spec.policy.bridge_wan_ip)
-                if not wanted <= {a.address for a in remote_facts if a.up}:
-                    raise OperationError(
-                        ErrorCode.PATH_UNKNOWN, "Bridge interface unavailable"
-                    )
-                remote_arch = await run_checked(
-                    spec.bridge_path, ("/usr/bin/uname", "-m"), loop.time() + 5
-                )
-                remote_digest = await asyncio.to_thread(
-                    verify_artifact,
-                    spec.bridge_artifact,
-                    remote_arch.stdout.decode().strip(),
-                )
-                boot = await run_checked(
-                    spec.bridge_path,
-                    ("/usr/bin/cat", "/proc/sys/kernel/random/boot_id"),
-                    loop.time() + 5,
-                )
-                facts = (
-                    *identity,
-                    digest,
-                    remote_digest,
-                    boot.stdout.decode().strip(),
-                    *sorted(
-                        f"{a.interface}:{a.address}/{a.prefix}"
-                        for a in remote_facts
-                        if a.up and a.address in wanted
-                    ),
-                )
-                if not spec.preview:
-                    if (
-                        spec.policy.bridge_wan_ip is None
-                        or spec.policy.local_wan_ip is None
-                    ):
-                        raise OperationError(
-                            ErrorCode.INVALID_SCOPE, "Missing WAN scope"
-                        )
-                    route = await route_to(spec.policy.bridge_wan_ip)
-                    if route.source != spec.policy.local_wan_ip:
-                        raise OperationError(
-                            ErrorCode.PATH_UNKNOWN, "WAN route mismatch"
-                        )
-                    facts += (route.interface, route.source, route.gateway or "")
-                if not spec.source_isolated or not spec.budget_confirmed:
-                    raise OperationError(
-                        ErrorCode.CONFIRMATION_REQUIRED,
-                        "Source and budget not confirmed",
-                    )
-                return facts
-            if spec.bridge_path is not None or spec.bridge_artifact is not None:
-                raise OperationError(
-                    ErrorCode.INVALID_SCOPE, "Direct profile must not use Bridge"
-                )
-            facts = await addresses()
-            wanted = {spec.policy.lan_interface}
-            if not spec.preview:
-                wanted.add("127.0.0.1")
-            selected = tuple(
-                sorted(
-                    f"{a.interface}:{a.address}/{a.prefix}"
-                    for a in facts
-                    if a.up and a.address in wanted
-                )
-            )
-            if any(not any(a.up and a.address == ip for a in facts) for ip in wanted):
-                raise OperationError(
-                    ErrorCode.PATH_UNKNOWN, "DDS interface unavailable"
-                )
-            if not spec.source_isolated or not spec.budget_confirmed:
-                raise OperationError(
-                    ErrorCode.CONFIRMATION_REQUIRED, "Source and budget not confirmed"
-                )
-            return (digest, *selected)
+            return await self._dds_facts(spec)
         if isinstance(spec, LocalShellRequest):
+            return self._local_shell_facts(spec)
+        return await self._ssh_operation_facts(spec, actual_path)
+
+    async def _dds_facts(self, spec: DdsSpec) -> tuple[str, ...]:
+        """Observe local or Bridge interface identity and the pinned artifacts."""
+        validate_dds(spec.policy)
+        if spec.policy.reclaim and not spec.preview and not spec.stable_volatile:
+            raise OperationError(
+                ErrorCode.CONFIRMATION_REQUIRED,
+                "Reclaim requires confirmed stable volatile QoS",
+            )
+        if self._profile is None:
+            raise OperationError(ErrorCode.INVALID_SCOPE, "Select a profile")
+        if not spec.source_isolated or not spec.budget_confirmed:
+            raise OperationError(
+                ErrorCode.CONFIRMATION_REQUIRED, "Source and budget not confirmed"
+            )
+        digest = await asyncio.to_thread(
+            verify_artifact, spec.artifact, platform.machine()
+        )
+        if self._profile.topology == "bridged":
             if (
-                not spec.shell.is_absolute()
-                or not spec.shell.is_file()
-                or not os.access(spec.shell, os.X_OK)
-            ):
-                raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid local shell")
-            info = spec.shell.stat()
-            facts = (str(spec.shell), str(info.st_dev), str(info.st_ino))
-            if spec.dds_unit is not None:
-                local, policy = self._local_dds(spec.dds_unit)
-                if spec.runtime_profile not in {"humble", "jazzy"}:
-                    raise OperationError(
-                        ErrorCode.INVALID_SCOPE, "Select a verified ROS runtime profile"
-                    )
-                facts += (
-                    spec.dds_unit,
-                    str(local.work),
-                    str(policy.loopback_domain),
-                    spec.runtime_profile,
-                )
-            return facts
-        if isinstance(
-            spec,
-            (
-                MappingSpec,
-                InternetRequest,
-                RemoteShellRequest,
-                NativeFileRequest,
-                ManagedFileRequest,
-            ),
-        ):
-            if (
-                self._profile is not None
-                and self._profile.topology == "bridged"
-                and spec.target != "bridge"
-            ):
-                if spec.entry is None or actual_path is None:
-                    raise OperationError(
-                        ErrorCode.INVALID_SCOPE,
-                        "Remote requires an explicit owned Bridge entry",
-                    )
-            elif (
-                spec.entry is not None
-                or spec.path.entry_address != spec.path.address
-                or spec.path.control is not None
+                spec.bridge_path is None
+                or spec.bridge_artifact is None
+                or spec.bridge_path.jump is not None
             ):
                 raise OperationError(
-                    ErrorCode.INVALID_SCOPE, "Unexpected externally owned SSH entry"
+                    ErrorCode.INVALID_SCOPE, "Missing authenticated Bridge path"
                 )
-            facts = await self._ssh_facts(actual_path or spec.path, spec.target)
-            if spec.entry is not None:
-                facts += await self._ssh_facts(spec.entry, "bridge")
-                facts += await self._ssh_facts(
-                    replace(spec.path, entry_address=spec.entry.address), spec.target
+            identity = await self._ssh_facts(spec.bridge_path, "bridge")
+            bridge_facts = await inspect_bridge_artifact(
+                spec.bridge_path, spec.bridge_artifact
+            )
+            network_facts = await inspect_dds_path(
+                spec.policy, spec.preview, spec.bridge_path
+            )
+            return (*identity, digest, *bridge_facts, *network_facts)
+        if spec.bridge_path is not None or spec.bridge_artifact is not None:
+            raise OperationError(
+                ErrorCode.INVALID_SCOPE, "Direct profile must not use Bridge"
+            )
+        return (digest, *await inspect_dds_path(spec.policy, spec.preview))
+
+    def _local_shell_facts(self, spec: LocalShellRequest) -> tuple[str, ...]:
+        """Bind the shell executable and any live DDS environment."""
+        if (
+            not spec.shell.is_absolute()
+            or not spec.shell.is_file()
+            or not os.access(spec.shell, os.X_OK)
+        ):
+            raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid local shell")
+        info = spec.shell.stat()
+        facts = (str(spec.shell), str(info.st_dev), str(info.st_ino))
+        if spec.dds_unit is not None:
+            local, policy = self._local_dds(spec.dds_unit)
+            if spec.runtime_profile not in {"humble", "jazzy"}:
+                raise OperationError(
+                    ErrorCode.INVALID_SCOPE, "Select a verified ROS runtime profile"
                 )
-            if isinstance(spec, RemoteShellRequest) and spec.internet_unit is not None:
-                internet = self._units.get(spec.internet_unit)
-                if (
-                    internet is None
-                    or internet.stopping
-                    or not isinstance(internet.spec, InternetRequest)
-                    or internet.spec.target != spec.target
-                    or internet.spec.path != spec.path
-                    or internet.spec.entry != spec.entry
-                    or not isinstance(internet.handle, InternetAccess)
-                    or internet.handle.reverse.child.process.returncode is not None
-                ):
-                    raise OperationError(
-                        ErrorCode.INVALID_SCOPE,
-                        "Proxy shell requires a live Internet unit for the same target",
-                    )
-                facts += (internet.handle.uri,)
-            if isinstance(spec, NativeFileRequest) and (
-                type(spec.rate_kbit) is not int or spec.rate_kbit <= 0
+            facts += (
+                spec.dds_unit,
+                str(local.work),
+                str(policy.loopback_domain),
+                spec.runtime_profile,
+            )
+        return facts
+
+    async def _ssh_operation_facts(
+        self,
+        spec: MappingSpec
+        | InternetRequest
+        | RemoteShellRequest
+        | NativeFileRequest
+        | ManagedFileRequest,
+        actual_path: SshPath | None,
+    ) -> tuple[str, ...]:
+        """Bind an SSH operation to its profile, transport and dependent unit."""
+        if (
+            self._profile is not None
+            and self._profile.topology == "bridged"
+            and spec.target != "bridge"
+        ):
+            if spec.entry is None or actual_path is None:
+                raise OperationError(
+                    ErrorCode.INVALID_SCOPE,
+                    "Remote requires an explicit owned Bridge entry",
+                )
+        elif (
+            spec.entry is not None
+            or spec.path.entry_address != spec.path.address
+            or spec.path.control is not None
+            or spec.path.jump is not None
+        ):
+            raise OperationError(
+                ErrorCode.INVALID_SCOPE, "Unexpected externally owned SSH entry"
+            )
+        facts = await self._ssh_facts(actual_path or spec.path, spec.target)
+        if spec.entry is not None:
+            facts += await self._ssh_facts(spec.entry, "bridge")
+            facts += await self._ssh_facts(
+                replace(spec.path, entry_address=spec.entry.address), spec.target
+            )
+        if isinstance(spec, RemoteShellRequest) and spec.internet_unit is not None:
+            internet = self._units.get(spec.internet_unit)
+            if (
+                internet is None
+                or internet.stopping
+                or not isinstance(internet.spec, InternetRequest)
+                or internet.spec.target != spec.target
+                or internet.spec.path != spec.path
+                or internet.spec.entry != spec.entry
+                or not isinstance(internet.handle, InternetAccess)
+                or internet.handle.reverse.child.process.returncode is not None
             ):
-                raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid file rate")
-            if isinstance(spec, ManagedFileRequest) and spec.direction not in {
-                "upload",
-                "download",
-            }:
-                raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid file direction")
-            return facts
-        raise OperationError(ErrorCode.INVALID_SCOPE, "Unsupported operation")
+                raise OperationError(
+                    ErrorCode.INVALID_SCOPE,
+                    "Proxy shell requires a live Internet unit for the same target",
+                )
+            facts += (internet.handle.uri,)
+        if isinstance(spec, NativeFileRequest) and (
+            type(spec.rate_kbit) is not int or spec.rate_kbit <= 0
+        ):
+            raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid file rate")
+        if isinstance(spec, ManagedFileRequest) and spec.direction not in {
+            "upload",
+            "download",
+        }:
+            raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid file direction")
+        return facts
 
     def _resuming(self, spec: OperationSpec) -> bool:
         partial = self._resume.partial
@@ -588,12 +551,21 @@ class Session:
             and self._pending[0].unit_id == partial.unit_id
         )
 
-    async def _entry_candidate(self, spec) -> None:
+    async def _entry_candidate(
+        self,
+        spec: MappingSpec
+        | InternetRequest
+        | RemoteShellRequest
+        | NativeFileRequest
+        | ManagedFileRequest,
+    ) -> None:
         if (
             self._profile is None
             or self._profile.topology != "bridged"
             or spec.target == "bridge"
             or spec.entry.control is not None
+            or spec.entry.jump is not None
+            or spec.path.jump is not None
             or spec.entry.entry_address != spec.entry.address
             or spec.path.control is not None
             or spec.path.entry_address != spec.path.address
@@ -626,6 +598,14 @@ class Session:
             session = self._id
             # Reserve the only mutation while awaiting actual facts.
             request = uuid4().hex
+            logger.info(
+                "Preparing operation session=%s request=%s kind=%s",
+                session,
+                request,
+                type(spec).__name__,
+            )
+            self._preparing_id = request
+            self._prepare_canceled = False
             owner = asyncio.get_running_loop().create_future()
             self._starting = owner
         management = None
@@ -634,16 +614,19 @@ class Session:
         result = None
         try:
             actual = spec
-            if isinstance(spec, DdsSpec) and spec.interactive_auth:
+            if isinstance(spec, DdsSpec) and (
+                spec.bridge_path is not None or spec.interactive_auth
+            ):
                 if (
                     self._profile.topology != "bridged"
                     or spec.bridge_path is None
                     or spec.bridge_path.control is not None
+                    or spec.bridge_path.jump is not None
                     or self._journal is None
                 ):
                     raise OperationError(
                         ErrorCode.INVALID_SCOPE,
-                        "Interactive Bridge preparation requires an owned path and journal",
+                        "Bridge preparation requires an owned path and journal",
                     )
                 await self._ssh_facts(spec.bridge_path, "bridge")
                 private_directory(spec.bridge_path.config.parent)
@@ -651,7 +634,8 @@ class Session:
                     tempfile.mkdtemp(prefix="m-", dir=spec.bridge_path.config.parent)
                 )
                 management = await acquire_management(
-                    replace(spec.bridge_path, control=work / "ctl"), self._terminal
+                    replace(spec.bridge_path, control=work / "ctl"),
+                    self._terminal if spec.interactive_auth else None,
                 )
                 actual = replace(spec, bridge_path=management.path)
             elif (
@@ -685,7 +669,7 @@ class Session:
             facts = await self._facts(actual, actual_path)
             prepared = PreparedOperation(request, session, EffectiveScope(spec, facts))
             async with self._lock:
-                if self._id != session or self._stopping:
+                if self._id != session or self._stopping or self._prepare_canceled:
                     result = _failure(
                         ErrorCode.CANCELED, "Context changed", session, request
                     )
@@ -723,6 +707,21 @@ class Session:
                 work = None
         except OSError as exc:
             result = _failure(ErrorCode.PATH_UNSAFE, str(exc), session, request)
+        except Exception as exc:
+            logger.error(
+                "Preparation failed request=%s error=%s", request, type(exc).__name__
+            )
+            result = _failure(
+                ErrorCode.INTERNAL_ERROR,
+                "Unexpected preparation failure",
+                session,
+                request,
+                cleanup=Cleanup.PENDING if work is not None else Cleanup.CONFIRMED,
+            )
+            if work is not None and management is None:
+                result = replace(result, retained_artifacts=(str(work),))
+                self._pending.append(result)
+                work = None
         finally:
             if work is not None:
                 released = await self._release_preparation(
@@ -733,8 +732,21 @@ class Session:
             async with self._lock:
                 if self._starting is owner:
                     self._starting = None
+                    self._preparing_id = None
+                    self._prepare_canceled = False
                 if not owner.done():
                     owner.set_result(None)
+        if isinstance(result, OpResult):
+            logger.warning(
+                "Preparation failed request=%s code=%s cleanup=%s",
+                request,
+                result.error_code,
+                result.cleanup.value,
+            )
+        else:
+            logger.debug("Preparation complete request=%s", request)
+        if result is None:
+            raise RuntimeError("Preparation produced no result")
         return result
 
     def _expire(self, request_id: str) -> None:
@@ -814,54 +826,21 @@ class Session:
                         ErrorCode.INVALID_SCOPE,
                         "Managed task needs its own transport and journal",
                     )
-                private_directory(spec.path.config.parent)
-                work = Path(
-                    tempfile.mkdtemp(prefix="file-", dir=spec.path.config.parent)
+                result, transport_confirmed = await run_managed_transfer(
+                    spec.path,
+                    spec.transfer,
+                    spec.direction,
+                    journal=self._journal,
+                    unit_id=unit_id,
+                    resume_slot=self._resume if spec.transfer.resume else None,
+                    terminal=self._terminal if spec.interactive_auth else None,
                 )
-                management = None
-                result = None
-                try:
-                    management = await acquire_management(
-                        replace(spec.path, control=work / "ctl"),
-                        self._terminal if spec.interactive_auth else None,
+                if spec.transfer.resume:
+                    self._resume_request = (
+                        spec
+                        if transport_confirmed and self._resume.partial is not None
+                        else None
                     )
-                    if spec.direction == "upload":
-                        result = await upload(
-                            management.path,
-                            spec.transfer,
-                            journal=self._journal,
-                            unit_id=unit_id,
-                            resume_slot=self._resume if spec.transfer.resume else None,
-                        )
-                    else:
-                        result = await download(
-                            management.path,
-                            spec.transfer,
-                            journal=self._journal,
-                            unit_id=unit_id,
-                            resume_slot=self._resume if spec.transfer.resume else None,
-                        )
-                finally:
-                    cleanup = Cleanup.CONFIRMED
-                    if management is not None:
-                        cleanup = (await release_management(management)).cleanup
-                    try:
-                        work.rmdir()
-                    except OSError:
-                        cleanup = Cleanup.PENDING
-                    if cleanup is not Cleanup.CONFIRMED:
-                        if result is None:
-                            raise OperationError(
-                                ErrorCode.CLEANUP_PENDING,
-                                "Managed transport cleanup unverified",
-                            )
-                        result = replace(result, cleanup=Cleanup.PENDING)
-                        # An unverified prior transport prevents any automatic reuse.
-                        self._resume_request = None
-                    elif spec.transfer.resume:
-                        self._resume_request = (
-                            spec if self._resume.partial is not None else None
-                        )
                 return result
             if status == 0:
                 return OpResult(
@@ -877,6 +856,11 @@ class Session:
                 if exc.code is ErrorCode.CLEANUP_PENDING
                 else Cleanup.CONFIRMED
             )
+            if (
+                isinstance(spec, ManagedFileRequest)
+                and cleanup is not Cleanup.CONFIRMED
+            ):
+                self._resume_request = None
             return _failure(exc.code, str(exc), cleanup=cleanup)
 
     async def _run_task(
@@ -1023,6 +1007,13 @@ class Session:
         prepared = request.prepared
         spec = prepared.scope.spec
         unit_id = self._resume.partial.unit_id if self._resuming(spec) else uuid4().hex
+        kind = (
+            "dds"
+            if isinstance(spec, DdsSpec)
+            else "internet"
+            if isinstance(spec, InternetRequest)
+            else "mapping"
+        )
         handle = None
         outcome = None
         management = request.management
@@ -1056,113 +1047,17 @@ class Session:
                 outcome = await self._run_task(spec, request, unit_id)
             else:
                 if isinstance(spec, DdsSpec):
-                    if self._journal is None:
-                        raise OperationError(
-                            ErrorCode.PATH_UNSAFE, "DDS requires a private risk journal"
-                        )
-                    old = next(
-                        (uid for uid, u in self._units.items() if u.kind == "dds"), None
-                    )
-                    if old is not None:
-                        result = await self.stop(old)
-                        if result.cleanup is not Cleanup.CONFIRMED:
-                            raise OperationError(
-                                ErrorCode.CLEANUP_PENDING,
-                                "Previous DDS unit not stopped",
-                            )
-                    if request.canceled.is_set() or self._stopping:
-                        raise OperationError(ErrorCode.CANCELED, "Request canceled")
-                    if (
-                        spec.bridge_path is not None
-                        and spec.bridge_artifact is not None
-                    ):
-                        if spec.bridge_path.control is not None:
-                            raise OperationError(
-                                ErrorCode.INVALID_SCOPE,
-                                "Session must own the Bridge transport",
-                            )
-                        if management is None:
-                            private_directory(spec.bridge_path.config.parent)
-                            management_work = Path(
-                                tempfile.mkdtemp(
-                                    prefix="m-", dir=spec.bridge_path.config.parent
-                                )
-                            )
-                            management = await acquire_management(
-                                replace(
-                                    spec.bridge_path, control=management_work / "ctl"
-                                )
-                            )
-                        actual_spec = replace(spec, bridge_path=management.path)
-                        if (
-                            await self._facts(actual_spec) != prepared.scope.facts
-                            or request.canceled.is_set()
-                        ):
-                            raise OperationError(
-                                ErrorCode.CANCELED, "Bridge scope changed or canceled"
-                            )
-                        handle = await start_bridged(
-                            spec.policy,
-                            management.path,
-                            spec.artifact,
-                            spec.bridge_artifact,
-                            spec.runtime,
-                            preview=spec.preview,
-                            source_isolated=spec.source_isolated,
-                            budget_confirmed=spec.budget_confirmed,
-                            stable_volatile=spec.stable_volatile,
-                            journal=self._journal,
-                            unit_id=unit_id,
-                        )
-                    else:
-                        handle = await start_direct(
-                            spec.policy,
-                            spec.artifact,
-                            spec.runtime,
-                            preview=spec.preview,
-                            source_isolated=spec.source_isolated,
-                            budget_confirmed=spec.budget_confirmed,
-                            stable_volatile=spec.stable_volatile,
-                            journal=self._journal,
-                            unit_id=unit_id,
-                        )
-                    kind = "dds"
-                elif isinstance(spec, InternetRequest):
-                    if any(u.kind == "internet" for u in self._units.values()):
-                        raise OperationError(
-                            ErrorCode.BUSY, "Stop the previous Internet unit"
-                        )
-                    handle = (
-                        await start_internet(
-                            request.actual_path or spec.path,
-                            spec.internet,
-                            self._terminal,
-                        )
-                        if spec.interactive_auth
-                        else await start_internet(
-                            request.actual_path or spec.path, spec.internet
-                        )
-                    )
-                    kind = "internet"
+                    handle = await self._start_dds_unit(spec, request, unit_id)
                 else:
-                    if sum(u.kind == "mapping" for u in self._units.values()) >= 16:
-                        raise OperationError(
-                            ErrorCode.RESOURCE_LIMIT, "Mapping limit reached"
-                        )
-                    handle = (
-                        await start_forward(
-                            request.actual_path or spec.path,
-                            spec.forward,
-                            self._terminal,
-                        )
-                        if spec.interactive_auth
-                        else await start_forward(
-                            request.actual_path or spec.path, spec.forward
-                        )
+                    handle = await self._start_ssh_unit(
+                        spec, request.actual_path or spec.path
                     )
-                    kind = "mapping"
                 path_facts = (
-                    await self._dds_path(spec, handle)
+                    await inspect_dds_path(
+                        spec.policy,
+                        spec.preview,
+                        handle.path if isinstance(handle, BridgedAccess) else None,
+                    )
                     if isinstance(spec, DdsSpec)
                     else ()
                 )
@@ -1180,49 +1075,71 @@ class Session:
                         self._units[unit_id].monitor = asyncio.create_task(
                             self._monitor(unit_id)
                         )
+                        logger.info(
+                            "Unit ready session=%s request=%s unit=%s kind=%s",
+                            self._id,
+                            request_id,
+                            unit_id,
+                            kind,
+                        )
                         return OpResult("Ready", request_id, self._id, unit_id)
-                result = await handle.stop()
-                outcome = _failure(
-                    ErrorCode.CANCELED,
-                    "Late resource withdrawn",
-                    self._id,
-                    request_id,
-                    cleanup=result.cleanup,
+                raise OperationError(
+                    ErrorCode.CANCELED, "Startup request no longer current"
                 )
         except OperationError as exc:
-            code, message = exc.code, str(exc)
-            if handle is not None and unit_id not in self._units:
-                rollback = await handle.stop()
-                if rollback.cleanup is not Cleanup.CONFIRMED:
-                    code = ErrorCode.CLEANUP_PENDING
-                    message = "Native startup rollback unconfirmed"
-            cleanup = (
+            outcome = _failure(
+                exc.code,
+                str(exc),
+                self._id,
+                request_id,
+                unit_id,
                 Cleanup.PENDING
-                if code is ErrorCode.CLEANUP_PENDING
-                else Cleanup.CONFIRMED
+                if exc.code is ErrorCode.CLEANUP_PENDING
+                else Cleanup.CONFIRMED,
             )
-            outcome = _failure(code, message, self._id, request_id, cleanup=cleanup)
-        except BaseException:
-            if handle is not None and unit_id not in self._units:
-                result = await handle.stop()
-                if result.cleanup is not Cleanup.CONFIRMED:
-                    self._pending.append(result)
+        except asyncio.CancelledError:
+            outcome = _failure(
+                ErrorCode.CANCELED, "Startup canceled", self._id, request_id, unit_id
+            )
             raise
+        except Exception as exc:
+            logger.error(
+                "Operation startup failed request=%s error=%s",
+                request_id,
+                type(exc).__name__,
+            )
+            outcome = _failure(
+                ErrorCode.INTERNAL_ERROR,
+                "Unexpected operation startup failure",
+                self._id,
+                request_id,
+                unit_id,
+                Cleanup.PENDING,
+            )
         finally:
-            if request.actual_path is not None and request.management_work is None:
-                management_work = None  # Native task already retired its actual entry.
-            if unit_id not in self._units and management_work is not None:
+            try:
+                # A native owner is either committed or withdrawn through the same stop contract.
                 if (
-                    management is None
+                    handle is not None
+                    and unit_id not in self._units
                     and outcome is not None
-                    and outcome.cleanup is Cleanup.PENDING
                 ):
-                    outcome = replace(
-                        outcome,
-                        retained_artifacts=outcome.retained_artifacts
-                        + (str(management_work),),
+                    rollback = await self._rollback_unit(
+                        unit_id, kind, handle, management, management_work, spec
                     )
-                else:
+                    management_work = None
+                    if rollback.cleanup is not Cleanup.CONFIRMED:
+                        outcome = replace(
+                            outcome,
+                            cleanup=rollback.cleanup,
+                            retained_artifacts=rollback.retained_artifacts,
+                            message="Startup withdrawal unconfirmed",
+                        )
+                    elif outcome.error_code is ErrorCode.INTERNAL_ERROR:
+                        outcome = replace(outcome, cleanup=Cleanup.CONFIRMED)
+                if request.actual_path is not None and request.management_work is None:
+                    management_work = None  # A finite task retired its own entry.
+                if unit_id not in self._units and management_work is not None:
                     released = await self._release_preparation(
                         management,
                         management_work,
@@ -1236,86 +1153,168 @@ class Session:
                     ):
                         outcome = replace(
                             outcome,
-                            cleanup=Cleanup.PENDING,
+                            cleanup=released.cleanup,
                             retained_artifacts=outcome.retained_artifacts
                             + released.retained_artifacts,
                         )
-            if (
-                outcome is not None
-                and outcome.cleanup is not Cleanup.CONFIRMED
-                and outcome not in self._pending
-            ):
-                self._pending.append(outcome)
-            async with self._lock:
-                if self._starting is owner:
-                    self._starting = None
-                    self._active_request = None
-                if not owner.done():
-                    owner.set_result(None)
+                if outcome is not None and outcome.cleanup is not Cleanup.CONFIRMED:
+                    if outcome not in self._pending and not any(
+                        p.unit_id == outcome.unit_id and outcome.unit_id is not None
+                        for p in self._pending
+                    ):
+                        self._pending.append(outcome)
+            finally:
+                # Never strand a waiter if a cleanup operation itself raises.
+                async with self._lock:
+                    if self._starting is owner:
+                        self._starting = None
+                        self._active_request = None
+                    if not owner.done():
+                        owner.set_result(None)
+        if outcome is None:
+            raise RuntimeError("Operation produced no result")
+        logger.log(
+            logging.WARNING if outcome.error_code else logging.INFO,
+            "Operation completed request=%s unit=%s state=%s code=%s cleanup=%s",
+            request_id,
+            unit_id,
+            outcome.state,
+            outcome.error_code,
+            outcome.cleanup.value,
+        )
         return outcome
 
-    async def _dds_path(
-        self, spec: DdsSpec, handle: DirectAccess | BridgedAccess
-    ) -> tuple:
-        """Observe only the interfaces and WAN routes of this live DDS generation."""
-        local = await addresses()
-        wanted = {"127.0.0.1"} if not spec.preview else set()
-        if isinstance(handle, BridgedAccess):
-            remote = await run_checked(
-                handle.path,
-                ("/usr/sbin/ip", "-j", "-4", "address", "show"),
-                asyncio.get_running_loop().time() + 5,
+    async def _start_dds_unit(
+        self,
+        spec: DdsSpec,
+        request: _Request,
+        unit_id: str,
+    ) -> DirectAccess | BridgedAccess:
+        """Replace a verified DDS generation; preparation retains the Bridge entry."""
+        if self._journal is None:
+            raise OperationError(
+                ErrorCode.PATH_UNSAFE, "DDS requires a private risk journal"
             )
-            remote_addresses = parse_addresses(remote.stdout)
-            remote_wanted = {spec.policy.lan_interface}
-            if not spec.preview:
-                wanted.add(spec.policy.local_wan_ip)
-                remote_wanted.add(spec.policy.bridge_wan_ip)
-            if not remote_wanted <= {a.address for a in remote_addresses if a.up}:
+        previous = next(
+            (uid for uid, unit in self._units.items() if unit.kind == "dds"), None
+        )
+        if previous is not None:
+            result = await self.stop(previous)
+            if result.cleanup is not Cleanup.CONFIRMED:
                 raise OperationError(
-                    ErrorCode.PATH_UNKNOWN, "Bridge DDS interface lost"
+                    ErrorCode.CLEANUP_PENDING, "Previous DDS unit not stopped"
                 )
-            facts = tuple(
-                sorted(
-                    (a.interface, a.address, a.prefix)
-                    for a in remote_addresses
-                    if a.up and a.address in remote_wanted
-                )
+        if request.canceled.is_set() or self._stopping:
+            raise OperationError(ErrorCode.CANCELED, "DDS request canceled")
+        management = request.management
+        actual = replace(spec, bridge_path=management.path) if management else spec
+        if (
+            previous is not None
+            and await self._facts(actual) != request.prepared.scope.facts
+        ):
+            raise OperationError(
+                ErrorCode.PATH_UNKNOWN, "DDS scope changed during replacement"
             )
-            if not spec.preview:
-                route = await route_to(spec.policy.bridge_wan_ip)
-                raw = await run_checked(
-                    handle.path,
-                    (
-                        "/usr/sbin/ip",
-                        "-j",
-                        "-4",
-                        "route",
-                        "get",
-                        spec.policy.local_wan_ip,
-                    ),
-                    asyncio.get_running_loop().time() + 5,
+        if request.canceled.is_set() or self._stopping:
+            raise OperationError(ErrorCode.CANCELED, "DDS request canceled")
+        options = dict(
+            preview=spec.preview,
+            source_isolated=spec.source_isolated,
+            budget_confirmed=spec.budget_confirmed,
+            stable_volatile=spec.stable_volatile,
+            journal=self._journal,
+            unit_id=unit_id,
+        )
+        if spec.bridge_path is not None:
+            if management is None or spec.bridge_artifact is None:
+                raise OperationError(
+                    ErrorCode.INVALID_SCOPE, "Missing owned Bridge transport"
                 )
-                reverse = parse_route(raw.stdout, spec.policy.local_wan_ip)
-                if (
-                    route.source != spec.policy.local_wan_ip
-                    or reverse.source != spec.policy.bridge_wan_ip
-                ):
-                    raise OperationError(
-                        ErrorCode.PATH_UNKNOWN, "DDS WAN route changed"
-                    )
-                facts += (route, reverse)
+            return await start_bridged(
+                spec.policy,
+                management.path,
+                spec.artifact,
+                spec.bridge_artifact,
+                spec.runtime,
+                **options,
+            )
+        return await start_direct(spec.policy, spec.artifact, spec.runtime, **options)
+
+    async def _start_ssh_unit(
+        self, spec: MappingSpec | InternetRequest, path: SshPath
+    ) -> Forward | InternetAccess:
+        """Check capability limits and start one concrete SSH-backed owner."""
+        if isinstance(spec, InternetRequest):
+            if any(unit.kind == "internet" for unit in self._units.values()):
+                raise OperationError(ErrorCode.BUSY, "Stop the previous Internet unit")
+            if spec.interactive_auth:
+                return await start_internet(path, spec.internet, self._terminal)
+            return await start_internet(path, spec.internet)
+        if sum(unit.kind == "mapping" for unit in self._units.values()) >= 16:
+            raise OperationError(ErrorCode.RESOURCE_LIMIT, "Mapping limit reached")
+        if spec.interactive_auth:
+            return await start_forward(path, spec.forward, self._terminal)
+        return await start_forward(path, spec.forward)
+
+    async def _rollback_unit(
+        self,
+        unit_id: str,
+        kind: str,
+        handle: DirectAccess | BridgedAccess | Forward | InternetAccess,
+        management: ManagementHandle | None,
+        work: Path | None,
+        spec: OperationSpec,
+    ) -> OpResult:
+        """Retain the concrete owner and its transport if withdrawal cannot be proved."""
+        pending = _failure(
+            ErrorCode.CLEANUP_PENDING,
+            "Startup withdrawal not yet confirmed",
+            self._id,
+            unit=unit_id,
+            cleanup=Cleanup.PENDING,
+        )
+        self._units[unit_id] = _Unit(
+            kind, handle, management, work, spec, stopping=True
+        )
+        self._stop_locks[unit_id] = asyncio.Lock()
+        self._pending.append(pending)
+        return await self.stop(unit_id)
+
+    @staticmethod
+    async def _stop_owner(
+        handle: DirectAccess | BridgedAccess | Forward | InternetAccess,
+    ) -> OpResult:
+        """Translate unexpected owner failures without losing recovery state."""
+        try:
+            return await handle.stop()
+        except Exception as exc:
+            logger.error("Native resource cleanup failed: %s", type(exc).__name__)
+            return _failure(
+                ErrorCode.CLEANUP_PENDING,
+                "Native resource cleanup failed",
+                cleanup=Cleanup.PENDING,
+            )
+
+    @staticmethod
+    def _unit_healthy(unit: _Unit) -> bool:
+        """Use the same native liveness evidence in monitoring and presentation."""
+        handle = unit.handle
+        if isinstance(handle, InternetAccess):
+            children = (handle.reverse.child,) + (
+                (handle.proxy,) if handle.proxy else ()
+            )
+        elif isinstance(handle, BridgedAccess):
+            if handle.heartbeat.done():
+                return False
+            children = (handle.remote,) + (
+                (handle.local.child,) if handle.local else ()
+            )
         else:
-            wanted.add(spec.policy.lan_interface)
-            facts = ()
-        if not wanted <= {a.address for a in local if a.up}:
-            raise OperationError(ErrorCode.PATH_UNKNOWN, "Local DDS interface lost")
-        return facts + tuple(
-            sorted(
-                (a.interface, a.address, a.prefix)
-                for a in local
-                if a.up and a.address in wanted
-            )
+            children = (handle.child,)
+        if unit.management is not None:
+            children += (unit.management.child,)
+        return all(
+            c.process.returncode is None and not c.output_failed for c in children
         )
 
     async def _monitor(self, unit_id: str) -> None:
@@ -1327,25 +1326,27 @@ class Session:
             if unit is None:
                 return
             handle = unit.handle
-            if isinstance(handle, InternetAccess):
-                children = (handle.reverse.child,) + (
-                    (handle.proxy,) if handle.proxy else ()
-                )
-            elif isinstance(handle, BridgedAccess):
-                children = (handle.remote,) + (
-                    (handle.local.child,) if handle.local else ()
-                )
-            else:
-                children = (handle.child,)
             if (
                 isinstance(unit.spec, DdsSpec)
                 and asyncio.get_running_loop().time() >= next_path_check
             ):
                 next_path_check = asyncio.get_running_loop().time() + 5
                 try:
-                    if await self._dds_path(unit.spec, handle) != unit.path_facts:
+                    if (
+                        await inspect_dds_path(
+                            unit.spec.policy,
+                            unit.spec.preview,
+                            handle.path if isinstance(handle, BridgedAccess) else None,
+                        )
+                        != unit.path_facts
+                    ):
                         raise OperationError(ErrorCode.PATH_UNKNOWN, "DDS path changed")
                 except OperationError as exc:
+                    logger.warning(
+                        "DDS supervision failed unit=%s code=%s",
+                        unit_id,
+                        exc.code.value,
+                    )
                     result = await self.stop(unit_id)
                     self._last_failure = replace(
                         result, state="Failed", error_code=exc.code, message=str(exc)
@@ -1375,22 +1376,8 @@ class Session:
                         message="Reclaim stopped: observed QoS or discovery integrity violates the stable VOLATILE scope",
                     )
                     return
-            if (
-                any(child.process.returncode is not None for child in children)
-                or (
-                    unit.management is not None
-                    and unit.management.child.process.returncode is not None
-                )
-            ) or (
-                isinstance(handle, BridgedAccess)
-                and (
-                    handle.heartbeat.done()
-                    or (
-                        unit.management
-                        and unit.management.child.process.returncode is not None
-                    )
-                )
-            ):
+            if not self._unit_healthy(unit):
+                logger.warning("Native liveness lost unit=%s", unit_id)
                 result = await self.stop(unit_id)
                 self._last_failure = replace(
                     result,
@@ -1400,8 +1387,16 @@ class Session:
                 )
                 return
 
+    @property
+    def preparing_request_id(self) -> str | None:
+        """Expose the request identity while preparation is still awaiting facts."""
+        return self._preparing_id
+
     async def cancel(self, request_id: str) -> OpResult:
         async with self._lock:
+            preparing = self._preparing_id == request_id
+            if preparing:
+                self._prepare_canceled = True
             if self._request and self._request.prepared.request_id == request_id:
                 self._clear_request()
             active = self._active_request
@@ -1415,14 +1410,33 @@ class Session:
             result = await asyncio.shield(retiring)
             if result.cleanup is not Cleanup.CONFIRMED:
                 return result
-        return OpResult("Canceled", request_id, self._id)
+        logger.debug("Cancellation requested")
+        return OpResult(
+            "Canceled",
+            request_id,
+            self._id,
+            message="Preparation cancellation requested; awaiting cleanup"
+            if preparing
+            else "",
+        )
 
     async def stop(self, unit_id: str) -> OpResult:
+        """Withdraw one concrete owner; retain it for retry if cleanup is uncertain."""
         async with self._lock:
             lock = self._stop_locks.get(unit_id)
             unit = self._units.get(unit_id)
             if unit is not None:
                 unit.stopping = True
+                if not any(p.unit_id == unit_id for p in self._pending):
+                    self._pending.append(
+                        _failure(
+                            ErrorCode.CLEANUP_PENDING,
+                            "Unit withdrawal not yet confirmed",
+                            self._id,
+                            unit=unit_id,
+                            cleanup=Cleanup.PENDING,
+                        )
+                    )
             active = self._tasks.get(unit_id)
             if active is not None:
                 active.cancel()
@@ -1459,9 +1473,21 @@ class Session:
             if unit.monitor is not None and unit.monitor is not asyncio.current_task():
                 unit.monitor.cancel()
                 await asyncio.gather(unit.monitor, return_exceptions=True)
-            result = await unit.handle.stop()
+            result = await self._stop_owner(unit.handle)
             if result.cleanup is Cleanup.CONFIRMED and unit.management is not None:
-                result = await release_management(unit.management)
+                try:
+                    result = await release_management(unit.management)
+                except Exception as exc:
+                    logger.error(
+                        "Management cleanup failed unit=%s error=%s",
+                        unit_id,
+                        type(exc).__name__,
+                    )
+                    result = _failure(
+                        ErrorCode.CLEANUP_PENDING,
+                        "Management cleanup unverified",
+                        cleanup=Cleanup.PENDING,
+                    )
                 if (
                     result.cleanup is Cleanup.CONFIRMED
                     and unit.management_work is not None
@@ -1495,6 +1521,12 @@ class Session:
                 else:
                     unit.stopping = False
                     self._pending.append(result)
+            logger.log(
+                logging.INFO if result.cleanup is Cleanup.CONFIRMED else logging.ERROR,
+                "Unit stopped unit=%s cleanup=%s",
+                unit_id,
+                result.cleanup.value,
+            )
             return result
 
     async def _discard_resume(self) -> None:
@@ -1506,6 +1538,7 @@ class Session:
                 tempfile.mkdtemp(prefix="discard-", dir=spec.path.config.parent)
             )
         except OSError:
+            logger.warning("Cannot create private resume cleanup workspace")
             return
         management = None
         entry = None
@@ -1571,7 +1604,15 @@ class Session:
             self._resume_request = None
 
     async def disconnect(self) -> OpResult:
+        """Withdraw independent owners even when another owner's cleanup fails."""
         async with self._lock:
+            if self._stopping:
+                return _failure(
+                    ErrorCode.BUSY,
+                    "Disconnect already in progress",
+                    self._id,
+                    cleanup=Cleanup.PENDING,
+                )
             self._stopping = True
             self._clear_request()
             active = self._active_request
@@ -1582,20 +1623,61 @@ class Session:
             tasks = tuple(self._tasks.values())
             for entry in tasks:
                 entry.cancel()
-        if tasks:
-            await asyncio.gather(
-                *(asyncio.shield(entry.completion) for entry in tasks),
-                return_exceptions=True,
-            )
-        if starting is not None:
-            await asyncio.shield(starting)
-        if retiring is not None:
-            await asyncio.shield(retiring)
-        await self._discard_resume()
-        for uid in tuple(self._units):
-            await self.stop(uid)
+        try:
+            if tasks:
+                await asyncio.gather(
+                    *(asyncio.shield(entry.completion) for entry in tasks),
+                    return_exceptions=True,
+                )
+            if starting is not None:
+                await asyncio.shield(starting)
+            if retiring is not None:
+                try:
+                    await asyncio.shield(retiring)
+                except Exception as exc:
+                    logger.error(
+                        "Retiring request cleanup failed: %s", type(exc).__name__
+                    )
+                    self._pending.append(
+                        _failure(
+                            ErrorCode.CLEANUP_PENDING,
+                            "Retiring request cleanup failed",
+                            self._id,
+                            cleanup=Cleanup.PENDING,
+                        )
+                    )
+            try:
+                await self._discard_resume()
+            except Exception as exc:
+                logger.error("Resume cleanup failed: %s", type(exc).__name__)
+                self._pending.append(
+                    _failure(
+                        ErrorCode.CLEANUP_PENDING,
+                        "Resume cleanup failed",
+                        self._id,
+                        cleanup=Cleanup.PENDING,
+                    )
+                )
+            for uid in tuple(self._units):
+                try:
+                    await self.stop(uid)
+                except Exception as exc:
+                    logger.error(
+                        "Unit cleanup failed unit=%s error=%s", uid, type(exc).__name__
+                    )
+                    self._pending.append(
+                        _failure(
+                            ErrorCode.CLEANUP_PENDING,
+                            "Unit cleanup failed",
+                            self._id,
+                            unit=uid,
+                            cleanup=Cleanup.PENDING,
+                        )
+                    )
+        finally:
+            async with self._lock:
+                self._stopping = False
         async with self._lock:
-            self._stopping = False
             if self._units or self._tasks or self._pending:
                 return _failure(
                     ErrorCode.CLEANUP_PENDING,
@@ -1606,21 +1688,12 @@ class Session:
             return OpResult("Stopped", session_id=self._id)
 
     def snapshot(self) -> SessionSnapshot:
+        """Return immutable observed state without exposing native handles."""
         units = []
         for uid, unit in self._units.items():
             handle = unit.handle
-            if isinstance(handle, InternetAccess):
-                children = (handle.reverse.child,) + (
-                    (handle.proxy,) if handle.proxy is not None else ()
-                )
-            elif isinstance(handle, BridgedAccess):
-                children = (handle.remote,) + (
-                    (handle.local.child,) if handle.local is not None else ()
-                )
-            else:
-                children = (handle.child,)
-            healthy = all(child.process.returncode is None for child in children)
             pending = any(entry.unit_id == uid for entry in self._pending)
+            healthy = not pending and self._unit_healthy(unit)
             directory = (
                 handle.directory
                 if isinstance(handle, (DirectAccess, BridgedAccess))
@@ -1683,7 +1756,9 @@ class Session:
                     Cleanup.CONFIRMED,
                 )
             )
-        state = "Stopping" if self._stopping else "Active" if units else "Idle"
+        state: SessionState = (
+            "Stopping" if self._stopping else "Active" if units else "Idle"
+        )
         return SessionSnapshot(
             self._id,
             self._profile,

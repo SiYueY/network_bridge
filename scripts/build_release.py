@@ -15,15 +15,19 @@ ROOT = Path(__file__).resolve().parents[1]
 COMMIT = "ba5f358801d8114be035cfbf8a140e00725154cc"
 
 
-def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def digest(path: Path) -> str:
+    value = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            value.update(chunk)
+    return value.hexdigest()
 
 
-def run(*argv):
+def run(*argv: str) -> None:
     subprocess.run(argv, cwd=ROOT, check=True)
 
 
-def console(module, function):
+def console(module: str, function: str) -> str:
     return f"""#!/usr/bin/python3 -I
 import sys
 from pathlib import Path
@@ -34,7 +38,7 @@ raise SystemExit({function}())
 """
 
 
-def build(args):
+def build(args: argparse.Namespace) -> None:
     # Import only our fixed artifact validation, not development-site dependencies.
     import sys
 
@@ -233,7 +237,7 @@ exec /usr/bin/python3 -I -B -c 'import sys; from pathlib import Path; root=Path(
         )
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(

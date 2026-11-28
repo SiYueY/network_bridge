@@ -11,6 +11,8 @@ from network_bridge.process import run
 
 @dataclass(frozen=True)
 class InterfaceAddress:
+    """Observed address and interface flags, not a reachability guarantee."""
+
     interface: str
     address: str
     prefix: int
@@ -19,6 +21,8 @@ class InterfaceAddress:
 
 @dataclass(frozen=True)
 class Route:
+    """One concrete IPv4 route returned by the kernel."""
+
     destination: str
     interface: str
     source: str | None

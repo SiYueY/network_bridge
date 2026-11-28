@@ -1,14 +1,17 @@
 """Textual front end for the real Session; no native business owner in UI."""
 
+import logging
 import platform
 import shlex
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from ipaddress import IPv4Address
 from pathlib import Path
+from typing import TypeVar
 
 from rich.text import Text
 from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.containers import Horizontal, Vertical
+from textual.events import Key
 from textual.suggester import SuggestFromList
 from textual.widgets import Button, Input, Static
 
@@ -19,14 +22,12 @@ from network_bridge.model import (
     Cleanup,
     Config,
     DdsIntent,
-    Host,
     OperationError,
-    Profile,
-    Remote,
+    OpResult,
     TopicRule,
 )
 from network_bridge.network import addresses
-from network_bridge.recovery import RiskJournal, atomic_private_write
+from network_bridge.recovery import RiskJournal
 from network_bridge.session import (
     Confirmation,
     DdsSpec,
@@ -35,14 +36,25 @@ from network_bridge.session import (
     ManagedFileRequest,
     MappingSpec,
     NativeFileRequest,
+    OperationSpec,
     PreparedOperation,
     RemoteShellRequest,
     Session,
 )
-from network_bridge.ssh import external_shell_command, write_config
+from network_bridge.ssh import SshPath, external_shell_command, target_paths
 from network_bridge.tcp import ForwardSpec
 from network_bridge.tui.commands import COMMANDS, complete, parse
-from network_bridge.tui.screens import Confirm, Details, Form, Topics
+from network_bridge.tui.screens import (
+    Confirm,
+    Details,
+    Form,
+    Topics,
+    profile_candidate,
+    profile_fields,
+)
+
+logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 FEATURES = (
     ("dds", "⇄  DDS"),
@@ -70,7 +82,7 @@ class BridgeApp(App):
         journal: RiskJournal,
         artifact_dir: Path,
         initial: str | None = None,
-    ):
+    ) -> None:
         super().__init__()
         self.config_path, self.runtime, self.journal = config_path, runtime, journal
         self.artifact_dir, self.initial = artifact_dir, initial
@@ -182,7 +194,7 @@ class BridgeApp(App):
             "🔌×" if snapshot.units or pending else "🔌"
         )
 
-    def report(self, result) -> None:
+    def report(self, result: OpResult) -> None:
         message = f"{result.state}: {result.error_code.value if result.error_code else ''} {result.message}".strip()
         if result.commit:
             message += (
@@ -235,16 +247,22 @@ class BridgeApp(App):
         self.busy = True
         self.run_worker(self.execute(command), exit_on_error=False)
 
-    async def form(self, title, fields, note=""):
-        return await self.push_screen_wait(Form(title, tuple(fields), note))
+    async def form(
+        self,
+        title: str,
+        fields: list[tuple[str, str, str]],
+        note: str = "",
+        validator: Callable[[dict[str, str]], object] | None = None,
+    ) -> dict[str, str] | None:
+        return await self.push_screen_wait(Form(title, tuple(fields), note, validator))
 
-    async def confirm(self, title, details):
+    async def confirm(self, title: str, details: str) -> bool:
         return await self.push_screen_wait(Confirm(title, details))
 
-    async def details(self, title, details):
+    async def details(self, title: str, details: str) -> None:
         await self.push_screen_wait(Details(title, details))
 
-    async def select_profile(self, name):
+    async def select_profile(self, name: str) -> OpResult:
         profile = dict(self.config.profiles).get(name)
         if profile is None:
             raise ValueError("Unknown profile: " + name)
@@ -255,7 +273,7 @@ class BridgeApp(App):
             self.profile_name = name
         return result
 
-    async def configure(self, args):
+    async def configure(self, args: tuple[str, ...]) -> None:
         action = args[0] if args else "list"
         if action == "list":
             await self.details(
@@ -281,7 +299,7 @@ class BridgeApp(App):
                     f"Delete saved profile {name}? Active resources are unchanged.",
                 )
             ):
-                self.config = replace(
+                candidate = replace(
                     self.config,
                     profiles=tuple(
                         (n, p) for n, p in self.config.profiles if n != name
@@ -290,95 +308,31 @@ class BridgeApp(App):
                     if self.config.last_profile == name
                     else self.config.last_profile,
                 )
-                save(self.config_path, self.config)
+                save(self.config_path, candidate)
+                self.config = candidate
         elif action == "save":
             current = self.session.snapshot().profile
             name = args[1] if len(args) == 2 else self.profile_name or ""
             old = dict(self.config.profiles).get(name) or current
-            bridge = old.bridge if old else None
-            remote_lines = (
-                "; ".join(
-                    f"{n} {r.address} {r.ssh.user if r.ssh else '-'} {r.ssh.port if r.ssh else 22} {r.ssh.identity_file or '' if r.ssh else ''}".strip()
-                    for n, r in old.remotes
-                )
-                if old
-                else ""
-            )
-            f = await self.form(
+            fields = await self.form(
                 "Network configuration",
-                [
-                    ("name", "Profile name", name),
-                    (
-                        "topology",
-                        "Topology: direct / bridged",
-                        old.topology if old else "direct",
-                    ),
-                    ("bridge", "Bridge IPv4", bridge.host if bridge else ""),
-                    ("user", "Bridge SSH user", bridge.user if bridge else ""),
-                    ("port", "Bridge SSH port", str(bridge.port) if bridge else "22"),
-                    (
-                        "key",
-                        "Bridge identity file (optional)",
-                        bridge.identity_file or "" if bridge else "",
-                    ),
-                    (
-                        "remotes",
-                        "Remote entries: name IPv4 user port [identity]; separate by ; (user - = DDS only)",
-                        remote_lines,
-                    ),
-                ],
+                profile_fields(name, old),
+                validator=lambda values: profile_candidate(self.config, old, values),
             )
-            if not f:
+            if fields is None:
                 return
-            remotes = []
-            for item in f["remotes"].split(";"):
-                if not item.strip():
-                    continue
-                n, ip, user, port, *key = shlex.split(item)
-                if len(key) > 1:
-                    raise ValueError("Quote identity paths containing spaces.")
-                ip = str(IPv4Address(ip))
-                remotes.append(
-                    (
-                        n,
-                        Remote(
-                            ip,
-                            None
-                            if user == "-"
-                            else Host(ip, user, int(port), key[0] if key else None),
-                        ),
-                    )
-                )
-            host = (
-                Host(
-                    str(IPv4Address(f["bridge"])),
-                    f["user"],
-                    int(f["port"]),
-                    f["key"] or None,
-                )
-                if f["topology"] == "bridged"
-                else None
-            )
-            profile = replace(
-                old or Profile("direct", ()),
-                topology=f["topology"],
-                bridge=host,
-                remotes=tuple(remotes),
-            )
-            configs = dict(self.config.profiles)
-            configs[f["name"]] = profile
-            candidate = validate(Config(1, tuple(configs.items()), f["name"]))
-            if f["name"] in dict(self.config.profiles) and not await self.confirm(
+            candidate = profile_candidate(self.config, old, fields)
+            if fields["name"] in dict(self.config.profiles) and not await self.confirm(
                 "Save profile", "Replace the saved profile?"
             ):
                 return
             save(self.config_path, candidate)
             self.config = candidate
-            self.report(await self.select_profile(f["name"]))
+            self.report(await self.select_profile(fields["name"]))
         else:
             raise ValueError("Use /config list|save|load|delete")
 
-    async def choose_profile(self, args):
+    async def choose_profile(self, args: tuple[str, ...]) -> None:
         name = (
             args[0]
             if args
@@ -399,41 +353,13 @@ class BridgeApp(App):
         if name:
             self.report(await self.select_profile(name))
 
-    def paths(self, target):
+    async def paths(self, target: str) -> tuple[SshPath, SshPath | None]:
         profile = self.session.snapshot().profile
         if profile is None:
             raise ValueError("Select a profile first.")
-        if not self.known_hosts.exists() and not self.known_hosts.is_symlink():
-            atomic_private_write(self.known_hosts, b"")
+        return await target_paths(profile, target, self.runtime, self.known_hosts)
 
-        def path_for(name, host, ip):
-            if host is None:
-                raise ValueError("Target has no SSH endpoint.")
-            # Use stable configuration paths for same-Session continuation.
-            import hashlib
-
-            token = hashlib.sha256(repr((name, host, ip)).encode()).hexdigest()[:16]
-            return write_config(
-                self.runtime / (token + ".conf"),
-                "nb-" + token,
-                host,
-                ip,
-                self.known_hosts,
-            )
-
-        bridge = (
-            path_for("bridge", profile.bridge, profile.bridge.host)
-            if profile.bridge
-            else None
-        )
-        if target == "bridge" and bridge:
-            return bridge, None
-        remote = dict(profile.remotes).get(target)
-        if remote is None:
-            raise ValueError("Unknown SSH target.")
-        return path_for(target, remote.ssh, remote.address), bridge
-
-    def target_field(self):
+    def target_field(self) -> tuple[str, str, str]:
         profile = self.session.snapshot().profile
         if profile is None:
             raise ValueError("Select a profile first.")
@@ -446,7 +372,7 @@ class BridgeApp(App):
             names[0] if len(names) == 1 else "",
         )
 
-    async def native(self, operation):
+    async def native(self, operation: Callable[[], Awaitable[T]]) -> T:
         # Textual 8.2.8 resumes only if the suspend context exits normally.
         # Preserve exceptions, including cancellation, until terminal restoration.
         error = None
@@ -465,7 +391,7 @@ class BridgeApp(App):
             raise error
         return result
 
-    async def operate(self, spec, tty=False):
+    async def operate(self, spec: OperationSpec, tty: bool = False) -> OpResult | None:
         # Native authentication and shell use the real foreground TTY, not a simulated prompt.
         if self.journal.historical:
             raise ValueError("Historical cleanup pending: no new access may start.")
@@ -515,7 +441,7 @@ class BridgeApp(App):
             await self.session.cancel(prepared.request_id)
             self.request_id = None
 
-    async def stop_kind(self, kind, uid=None):
+    async def stop_kind(self, kind: str, uid: str | None = None) -> None:
         units = [u for u in self.session.snapshot().units if u.kind == kind]
         if uid:
             units = [u for u in units if u.unit_id == uid]
@@ -528,7 +454,7 @@ class BridgeApp(App):
             for unit in units:
                 self.report(await self.session.stop(unit.unit_id))
 
-    async def dds(self, args):
+    async def dds(self, args: tuple[str, ...]) -> None:
         action = (
             args[0]
             if args
@@ -663,10 +589,10 @@ class BridgeApp(App):
         if arch is None:
             raise ValueError("Unsupported Local architecture.")
 
-        def artifact(a):
-            return self.artifact_dir / f"ddsrouter-2.3.0-humble-{a}.AppImage"
+        def artifact(arch: str) -> Path:
+            return self.artifact_dir / f"ddsrouter-2.3.0-humble-{arch}.AppImage"
 
-        bridge = self.paths("bridge")[0] if profile.bridge else None
+        bridge = (await self.paths("bridge"))[0] if profile.bridge else None
         if bridge and f["arch"] not in {"amd64", "arm64"}:
             raise ValueError("Select the actual Bridge architecture.")
         result = await self.operate(
@@ -702,7 +628,7 @@ class BridgeApp(App):
             self.config = candidate
             self.topic_selection = ()
 
-    async def tcp(self, args):
+    async def tcp(self, args: tuple[str, ...]) -> None:
         action = (
             args[0]
             if args
@@ -750,7 +676,7 @@ class BridgeApp(App):
                 ],
             )
             if f:
-                path, entry = self.paths(f["target"])
+                path, entry = await self.paths(f["target"])
                 await self.operate(
                     MappingSpec(
                         path,
@@ -768,7 +694,10 @@ class BridgeApp(App):
                     tty=f["auth"] == "yes",
                 )
 
-    async def internet(self, args):
+        else:
+            raise ValueError("Unknown TCP action")
+
+    async def internet(self, args: tuple[str, ...]) -> None:
         action = (
             args[0]
             if args
@@ -803,7 +732,7 @@ class BridgeApp(App):
                 ],
             )
             if f:
-                path, entry = self.paths(f["target"])
+                path, entry = await self.paths(f["target"])
                 await self.operate(
                     InternetRequest(
                         path,
@@ -822,11 +751,14 @@ class BridgeApp(App):
                     tty=f["auth"] == "yes",
                 )
 
-    async def shell_files(self, command, args):
+        else:
+            raise ValueError("Unknown Internet action")
+
+    async def shell_files(self, command: str, args: tuple[str, ...]) -> None:
         if command == "/shell" and args and args[0] == "external":
             f = await self.form("Independent external SSH", [self.target_field()])
             if f:
-                path, entry = self.paths(f["target"])
+                path, entry = await self.paths(f["target"])
                 await self.details(
                     "Independent native SSH command",
                     external_shell_command(path, entry),
@@ -863,7 +795,7 @@ class BridgeApp(App):
             fields[0] = (fields[0][0], fields[0][1], args[0])
         f = await self.form("Native " + command[1:], fields)
         if f:
-            path, entry = self.paths(f["target"])
+            path, entry = await self.paths(f["target"])
             spec = (
                 NativeFileRequest(
                     path,
@@ -885,7 +817,7 @@ class BridgeApp(App):
             )
             await self.operate(spec, tty=True)
 
-    async def transfer(self, direction):
+    async def transfer(self, direction: str) -> None:
         f = await self.form(
             "Managed " + direction,
             [
@@ -907,7 +839,7 @@ class BridgeApp(App):
             ],
         )
         if f:
-            path, entry = self.paths(f["target"])
+            path, entry = await self.paths(f["target"])
             spec = TransferSpec(
                 Path(f["local"]),
                 f["remote"],
@@ -926,7 +858,7 @@ class BridgeApp(App):
                 tty=f["auth"] == "yes",
             )
 
-    async def status(self):
+    async def status(self) -> None:
         s = self.session.snapshot()
         lines = [f"Session: {s.state}", TRANSPARENT]
         lines.extend(
@@ -943,7 +875,7 @@ class BridgeApp(App):
             lines.append(f"Historical unresolved risk journal: {self.journal.path}")
         await self.details("Actual status", "\n".join(lines))
 
-    async def execute(self, command):
+    async def execute(self, command: str) -> None:
         try:
             args = parse(command)
             cmd, rest = args[0], args[1:]
@@ -994,8 +926,15 @@ class BridgeApp(App):
                         )
                     ):
                         self.exit()
-        except (OperationError, ValueError, TypeError, OSError) as exc:
+        except (OperationError, ValueError, OSError) as exc:
             self.notify(str(exc), severity="error", timeout=8)
+        except Exception as exc:
+            logger.error("UI operation failed: %s", type(exc).__name__)
+            self.notify(
+                "Internal error; inspect the application log.",
+                severity="error",
+                timeout=8,
+            )
         finally:
             self.busy = False
             self.refresh_snapshot()
@@ -1004,12 +943,13 @@ class BridgeApp(App):
         self.dispatch("/exit")
 
     def action_cancel_operation(self) -> None:
-        if self.request_id:
-            self.run_worker(self.session.cancel(self.request_id), exit_on_error=False)
+        request_id = self.request_id or self.session.preparing_request_id
+        if request_id:
+            self.run_worker(self.session.cancel(request_id), exit_on_error=False)
         else:
             self.notify("No active request. Ctrl+Q exits.")
 
-    def on_key(self, event) -> None:
+    def on_key(self, event: Key) -> None:
         field = self.query_one("#command", Input)
         if event.key == "tab" and field.has_focus:
             value = complete(field.value)

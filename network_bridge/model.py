@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import Literal
 
 
 class ErrorCode(str, Enum):
@@ -53,9 +54,36 @@ class OperationError(Exception):
         self.phase = phase
 
 
+OperationState = Literal[
+    "Ready",
+    "Selected",
+    "Stopped",
+    "Failed",
+    "Canceled",
+    "Exited",
+    "Committed",
+    "Unknown",
+]
+UnitState = Literal[
+    "Starting",
+    "Ready",
+    "Stopping",
+    "Stopped",
+    "Failed",
+    "Unknown",
+    "Running",
+    "Finishing",
+]
+SessionState = Literal["Idle", "Active", "Stopping"]
+CommitState = Literal["not_committed", "committed", "unknown"]
+VerificationState = Literal["not_verified", "verified", "mismatch"]
+
+
 @dataclass(frozen=True)
 class OpResult:
-    state: str
+    """Operation outcome; business success and cleanup evidence are independent."""
+
+    state: OperationState
     request_id: str = ""
     session_id: str = ""
     unit_id: str | None = None
@@ -64,12 +92,14 @@ class OpResult:
     evidence: tuple[str, ...] = ()
     cleanup: Cleanup = Cleanup.CONFIRMED
     retained_artifacts: tuple[str, ...] = ()
-    commit: str | None = None
-    verification: str | None = None
+    commit: CommitState | None = None
+    verification: VerificationState | None = None
 
 
 @dataclass(frozen=True)
 class Host:
+    """SSH identity and port, distinct from the selected network address."""
+
     host: str
     user: str
     port: int = 22
@@ -78,18 +108,24 @@ class Host:
 
 @dataclass(frozen=True)
 class Remote:
+    """A target network address with optional SSH access identity."""
+
     address: str
     ssh: Host | None = None
 
 
 @dataclass(frozen=True)
 class TopicRule:
+    """Native raw DDS topic and optional type match."""
+
     name: str
     type: str | None = None
 
 
 @dataclass(frozen=True)
 class Builtin:
+    """Explicit static DDS topic and QoS contract."""
+
     name: str
     type: str
     reliability: str
@@ -102,6 +138,8 @@ class Builtin:
 
 @dataclass(frozen=True)
 class DdsIntent:
+    """Persisted DDS policy; never implies permission to start traffic."""
+
     lan_domain: int
     lan_interface: str
     loopback_domain: int = 42
@@ -121,6 +159,8 @@ class DdsIntent:
 
 @dataclass(frozen=True)
 class Range:
+    """IPv4 CIDR and optional inclusive TCP port range."""
+
     cidr: str
     first_port: int | None = None
     last_port: int | None = None
@@ -128,6 +168,8 @@ class Range:
 
 @dataclass(frozen=True)
 class Mapping:
+    """Persisted directional TCP mapping intent."""
+
     direction: str
     ssh_target: str
     destination_host: str
@@ -137,6 +179,8 @@ class Mapping:
 
 @dataclass(frozen=True)
 class TcpIntent:
+    """Persisted transparent scope and independent mappings."""
+
     ssh_target: str | None = None
     ranges: tuple[Range, ...] = ()
     mappings: tuple[Mapping, ...] = ()
@@ -144,6 +188,8 @@ class TcpIntent:
 
 @dataclass(frozen=True)
 class InternetIntent:
+    """Persisted HTTP proxy intent."""
+
     target: str
     mode: str
     listen_port: int | None = None
@@ -153,12 +199,16 @@ class InternetIntent:
 
 @dataclass(frozen=True)
 class FileIntent:
+    """Persisted transfer rate and target defaults."""
+
     rate_kbit: int
     target: str | None = None
 
 
 @dataclass(frozen=True)
 class Profile:
+    """Named topology data; live resources do not belong here."""
+
     topology: str
     remotes: tuple[tuple[str, Remote], ...]
     bridge: Host | None = None
@@ -170,6 +220,8 @@ class Profile:
 
 @dataclass(frozen=True)
 class Config:
+    """Versioned immutable configuration; mapping order is retained."""
+
     schema_version: int
     profiles: tuple[tuple[str, Profile], ...]
     last_profile: str | None = None

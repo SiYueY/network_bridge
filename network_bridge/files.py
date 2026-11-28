@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import logging
 import os
 import re
 import shutil
@@ -11,11 +12,25 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
-from network_bridge.model import Cleanup, ErrorCode, OperationError, OpResult
+from network_bridge.model import (
+    Cleanup,
+    CommitState,
+    ErrorCode,
+    OperationError,
+    OpResult,
+    VerificationState,
+)
 from network_bridge.process import CommandResult, run
-from network_bridge.recovery import RiskJournal
-from network_bridge.ssh import SshPath, build_argv
+from network_bridge.recovery import RiskJournal, private_directory
+from network_bridge.ssh import (
+    SshPath,
+    acquire_management,
+    build_argv,
+    release_management,
+)
 from network_bridge.terminal import Terminal
+
+logger = logging.getLogger(__name__)
 
 
 async def open_native(
@@ -102,6 +117,8 @@ def _digest(
 
 @dataclass(frozen=True)
 class TransferSpec:
+    """Explicit file, size, rate, space and commit authorization."""
+
     local_path: Path
     target_path: str
     rate_kbit: int
@@ -132,6 +149,8 @@ class PartialTransfer:
 
 @dataclass
 class ResumeSlot:
+    """One in-memory partial; never reconstruct ownership from historical data."""
+
     partial: PartialTransfer | None = None
 
 
@@ -272,16 +291,37 @@ async def _batch(
 
 def _check(result: CommandResult) -> None:
     if result.timeout or result.returncode or result.truncated:
+        logger.warning(
+            "SFTP batch failed exit=%s timeout=%s truncated=%s",
+            result.returncode,
+            result.timeout,
+            result.truncated,
+        )
         raise OperationError(
             ErrorCode.TIMEOUT if result.timeout else ErrorCode.NATIVE_EXIT,
             "Native SFTP batch failed",
         )
 
 
+async def _readback(
+    path: SshPath, spec: TransferSpec, source: str, destination: Path, deadline: float
+) -> None:
+    """Read one native file observation, enforcing the expected local stage budget."""
+    _check(
+        await _batch(
+            path,
+            spec,
+            "get " + _arg(source) + " " + _arg(str(destination)),
+            deadline,
+            destination,
+        )
+    )
+
+
 def _failure(
     exc: OperationError,
-    commit: str,
-    verification: str,
+    commit: CommitState,
+    verification: VerificationState,
     cleanup: Cleanup,
     retained: tuple[str, ...] = (),
 ) -> OpResult:
@@ -334,7 +374,8 @@ async def upload(
         else str(PurePosixPath(spec.target_path).parent / (".nb-" + uuid4().hex))
     )
     stage = stage_dir + "/payload"
-    commit, verification = "not_committed", "not_verified"
+    commit: CommitState = "not_committed"
+    verification: VerificationState = "not_verified"
     owned = partial is not None
     stage_ready = owned
     cleanup = Cleanup.CONFIRMED
@@ -356,7 +397,7 @@ async def upload(
             path.host_key,
         )
 
-    def record():
+    def record() -> None:
         if journal is not None:
             journal.owned(
                 unit_id,
@@ -370,7 +411,14 @@ async def upload(
             )
 
     error = None
-    temp = Path(tempfile.mkdtemp(prefix=".nb-check-", dir=spec.local_path.parent))
+    try:
+        temp = Path(tempfile.mkdtemp(prefix=".nb-check-", dir=spec.local_path.parent))
+    except OSError as exc:
+        if journal is not None and partial is None:
+            journal.finish(unit_id, "managed_stage")
+        raise OperationError(
+            ErrorCode.PATH_UNSAFE, "Cannot create upload verification stage"
+        ) from exc
     native_pending = False
     local_pending = False
     if partial:
@@ -381,14 +429,8 @@ async def upload(
             if not partial:
                 result = await _batch(path, spec, "mkdir " + _arg(stage_dir), deadline)
                 if result.timeout or result.returncode or result.truncated:
-                    return _failure(
-                        OperationError(
-                            ErrorCode.CLEANUP_PENDING, "Stage creation not confirmed"
-                        ),
-                        commit,
-                        verification,
-                        Cleanup.PENDING,
-                        (stage_dir,),
+                    raise OperationError(
+                        ErrorCode.CLEANUP_PENDING, "Stage creation not confirmed"
                     )
                 owned = True
                 record()
@@ -399,15 +441,7 @@ async def upload(
                 verb = "put"
                 length = 0
             else:
-                _check(
-                    await _batch(
-                        path,
-                        spec,
-                        "get " + _arg(stage) + " " + _arg(str(check)),
-                        deadline,
-                        check,
-                    )
-                )
+                await _readback(path, spec, stage, check, deadline)
                 length = await _verified_prefix(
                     check, spec.local_path, spec.expected_size
                 )
@@ -422,20 +456,16 @@ async def upload(
                         deadline,
                     )
                 )
-            _check(
-                await _batch(
-                    path,
-                    spec,
-                    "get " + _arg(stage) + " " + _arg(str(check)),
-                    deadline,
-                    check,
-                )
-            )
+            await _readback(path, spec, stage, check, deadline)
             observed, _ = await asyncio.to_thread(_digest, check, spec.expected_size)
             if observed != digest or _identity(spec.local_path.lstat()) != identity:
                 verification = "mismatch"
                 raise OperationError(
                     ErrorCode.VERIFY_FAILED, "Upload content or source changed"
+                )
+            if asyncio.get_running_loop().time() >= deadline:
+                raise OperationError(
+                    ErrorCode.TIMEOUT, "Transfer verification exceeded its time budget"
                 )
             # Stage content is verified, but final-path content is not yet established.
             commit = "unknown"
@@ -472,15 +502,7 @@ async def upload(
             else:
                 verification = "not_verified"
                 check.unlink()
-                _check(
-                    await _batch(
-                        path,
-                        spec,
-                        "get " + _arg(spec.target_path) + " " + _arg(str(check)),
-                        deadline,
-                        check,
-                    )
-                )
+                await _readback(path, spec, spec.target_path, check, deadline)
                 final, _ = await asyncio.to_thread(_digest, check, spec.expected_size)
                 verification = "verified" if final == digest else "mismatch"
                 if verification == "mismatch":
@@ -576,7 +598,8 @@ async def download(
         raise OperationError(
             ErrorCode.IDENTITY_MISMATCH, "Local target changed since partial creation"
         )
-    commit, verification = "not_committed", "not_verified"
+    commit: CommitState = "not_committed"
+    verification: VerificationState = "not_verified"
     if partial:
         temp = Path(partial.stage_dir)
         if _stage_identity(temp) != partial.local_directory:
@@ -636,15 +659,7 @@ async def download(
         try:
             if partial:
                 check.unlink(missing_ok=True)
-                _check(
-                    await _batch(
-                        path,
-                        spec,
-                        "get " + _arg(spec.target_path) + " " + _arg(str(check)),
-                        deadline,
-                        check,
-                    )
-                )
+                await _readback(path, spec, spec.target_path, check, deadline)
                 length = await _verified_prefix(stage, check, spec.expected_size)
                 if length < spec.expected_size:
                     _check(
@@ -658,15 +673,7 @@ async def download(
                     )
             else:
                 for file in (stage, check):
-                    _check(
-                        await _batch(
-                            path,
-                            spec,
-                            "get " + _arg(spec.target_path) + " " + _arg(str(file)),
-                            deadline,
-                            file,
-                        )
-                    )
+                    await _readback(path, spec, spec.target_path, file, deadline)
             a, _ = await asyncio.to_thread(_digest, stage, spec.expected_size)
             b, _ = await asyncio.to_thread(_digest, check, spec.expected_size)
             if a != b:
@@ -675,6 +682,10 @@ async def download(
                     ErrorCode.VERIFY_FAILED, "Remote observations differ"
                 )
             verification = "verified"
+            if asyncio.get_running_loop().time() >= deadline:
+                raise OperationError(
+                    ErrorCode.TIMEOUT, "Transfer verification exceeded its time budget"
+                )
             _local_path(target, False)
             if spec.overwrite:
                 current = _identity(target.lstat()) if target.exists() else None
@@ -793,3 +804,72 @@ async def discard_partial(
     if journal is not None:
         journal.finish(partial.unit_id, "managed_stage")
     slot.partial = None
+
+
+async def run_managed_transfer(
+    path: SshPath,
+    spec: TransferSpec,
+    direction: str,
+    *,
+    journal: RiskJournal,
+    unit_id: str,
+    resume_slot: ResumeSlot | None,
+    terminal: Terminal | None,
+) -> tuple[OpResult, bool]:
+    """Own one dedicated SFTP transport through transfer and verified cleanup.
+
+    The boolean is transport cleanup evidence, distinct from a retained partial.
+    Session may resume only when that evidence is confirmed.
+    """
+    if direction not in {"upload", "download"} or path.control is not None:
+        raise OperationError(
+            ErrorCode.INVALID_SCOPE, "Managed transfer needs an independent transport"
+        )
+    private_directory(path.config.parent)
+    work = Path(tempfile.mkdtemp(prefix="file-", dir=path.config.parent))
+    management = None
+    result = None
+    cleanup = Cleanup.CONFIRMED
+    try:
+        management = await acquire_management(
+            replace(path, control=work / "ctl"), terminal
+        )
+        transfer = upload if direction == "upload" else download
+        result = await transfer(
+            management.path,
+            spec,
+            journal=journal,
+            unit_id=unit_id,
+            resume_slot=resume_slot,
+        )
+    except OperationError as exc:
+        if exc.code is ErrorCode.CLEANUP_PENDING and management is None:
+            cleanup = Cleanup.PENDING
+        raise
+    finally:
+        if management is not None:
+            try:
+                cleanup = (await release_management(management)).cleanup
+            except Exception as exc:
+                logger.error(
+                    "Managed SFTP transport cleanup failed: %s", type(exc).__name__
+                )
+                cleanup = Cleanup.PENDING
+        if cleanup is Cleanup.CONFIRMED:
+            try:
+                work.rmdir()
+            except OSError:
+                cleanup = Cleanup.PENDING
+        if cleanup is not Cleanup.CONFIRMED:
+            if result is None:
+                raise OperationError(
+                    ErrorCode.CLEANUP_PENDING, "Managed transport cleanup unverified"
+                )
+            result = replace(
+                result,
+                cleanup=Cleanup.PENDING,
+                retained_artifacts=result.retained_artifacts + (str(work),),
+            )
+    if result is None:
+        raise RuntimeError("Managed transfer produced no result")
+    return result, cleanup is Cleanup.CONFIRMED

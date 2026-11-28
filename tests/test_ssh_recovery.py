@@ -1,10 +1,11 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from network_bridge.model import Host, OperationError
 from network_bridge.recovery import InstanceLock, RiskJournal, write_risk_records
-from network_bridge.ssh import SshPath, build_argv, write_config
+from network_bridge.ssh import build_argv, write_config
 
 
 class FoundationTests(unittest.TestCase):
@@ -46,7 +47,7 @@ class FoundationTests(unittest.TestCase):
                     "192.0.2.1",
                     root / "known_hosts",
                 )
-            child = SshPath(path.config, path.alias, root / "ctl")
+            child = replace(path, control=root / "ctl")
             self.assertIn("ProxyCommand=/bin/false", build_argv(child))
             self.assertNotIn("ClearAllForwardings=yes", build_argv(path, "forward"))
 

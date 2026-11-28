@@ -30,7 +30,7 @@ class TtyFixture(BridgeApp):
 
     async def exercise(self):
         work = self.runtime
-        path, entry = self.paths("robot")
+        path, entry = await self.paths("robot")
         assert entry is None
         server = await asyncio.start_server(echo, "127.0.0.1", 19000)
         background = None

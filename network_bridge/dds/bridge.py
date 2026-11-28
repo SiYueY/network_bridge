@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import shlex
 import tempfile
@@ -18,10 +19,18 @@ from network_bridge.dds.access import (
 from network_bridge.dds.configuration import generate_configs
 from network_bridge.dds.discovery import Directory
 from network_bridge.model import Cleanup, DdsIntent, ErrorCode, OperationError, OpResult
-from network_bridge.network import parse_addresses, parse_route, route_to
+from network_bridge.network import (
+    InterfaceAddress,
+    addresses,
+    parse_addresses,
+    parse_route,
+    route_to,
+)
 from network_bridge.process import Child, run, spawn, terminate
 from network_bridge.recovery import RiskJournal, private_directory
 from network_bridge.ssh import SshPath, build_argv, run_checked
+
+logger = logging.getLogger(__name__)
 
 
 def _path_arg(path: str) -> str:
@@ -35,6 +44,92 @@ def _path_arg(path: str) -> str:
 async def _remote(path: SshPath, *argv: str, timeout: float = 10) -> bytes:
     result = await run_checked(path, argv, asyncio.get_running_loop().time() + timeout)
     return result.stdout
+
+
+def _interface_facts(
+    observed: tuple[InterfaceAddress, ...],
+    wanted: set[str],
+    side: str,
+) -> tuple[str, ...]:
+    """Require every selected interface address and return stable comparison facts."""
+    if not wanted <= {item.address for item in observed if item.up}:
+        raise OperationError(
+            ErrorCode.PATH_UNKNOWN, f"{side} DDS interface unavailable"
+        )
+    return tuple(
+        sorted(
+            f"{side}:{item.interface}:{item.address}/{item.prefix}"
+            for item in observed
+            if item.up and item.address in wanted
+        )
+    )
+
+
+async def inspect_dds_path(
+    policy: DdsIntent,
+    preview: bool,
+    bridge: SshPath | None = None,
+) -> tuple[str, ...]:
+    """Use the same actual interface/route evidence before and during access."""
+    local_wanted = set() if preview else {"127.0.0.1"}
+    if bridge is None:
+        local_wanted.add(policy.lan_interface)
+        return _interface_facts(await addresses(), local_wanted, "Local")
+    remote_wanted = {policy.lan_interface}
+    if not preview:
+        if policy.local_wan_ip is None or policy.bridge_wan_ip is None:
+            raise OperationError(ErrorCode.INVALID_SCOPE, "Missing WAN scope")
+        local_wanted.add(policy.local_wan_ip)
+        remote_wanted.add(policy.bridge_wan_ip)
+    remote = parse_addresses(
+        await _remote(bridge, "/usr/sbin/ip", "-j", "-4", "address", "show", timeout=5)
+    )
+    facts = _interface_facts(remote, remote_wanted, "Bridge")
+    if local_wanted:
+        facts += _interface_facts(await addresses(), local_wanted, "Local")
+    if not preview:
+        route = await route_to(policy.bridge_wan_ip)
+        reverse = parse_route(
+            await _remote(
+                bridge,
+                "/usr/sbin/ip",
+                "-j",
+                "-4",
+                "route",
+                "get",
+                policy.local_wan_ip,
+                timeout=5,
+            ),
+            policy.local_wan_ip,
+        )
+        if (
+            route.source != policy.local_wan_ip
+            or reverse.source != policy.bridge_wan_ip
+        ):
+            raise OperationError(
+                ErrorCode.PATH_UNKNOWN, "DDS WAN route/interface mismatch"
+            )
+        for side, observed in (("Local", route), ("Bridge", reverse)):
+            facts += (
+                f"{side}:route:{observed.destination}:{observed.interface}:{observed.source}:{observed.gateway or ''}",
+            )
+    return facts
+
+
+async def inspect_bridge_artifact(path: SshPath, artifact: Path) -> tuple[str, str]:
+    """Bind the trusted artifact to the actual Bridge architecture and boot."""
+    arch = (await _remote(path, "/usr/bin/uname", "-m", timeout=5)).decode().strip()
+    digest = await asyncio.to_thread(verify_artifact, artifact, arch)
+    boot = (
+        (
+            await _remote(
+                path, "/usr/bin/cat", "/proc/sys/kernel/random/boot_id", timeout=5
+            )
+        )
+        .decode()
+        .strip()
+    )
+    return digest, boot
 
 
 async def _deploy(
@@ -126,6 +221,8 @@ async def _heartbeat(child: Child) -> None:
 
 @dataclass
 class BridgedAccess:
+    """Own a temporary Bridge lease and its optional paired Local Router."""
+
     remote: Child
     local: DirectAccess | None
     directory: Directory
@@ -164,6 +261,7 @@ class BridgedAccess:
                 pending = True
             await _remote(self.path, "/usr/bin/test", "!", "-e", self.work)
         except (OperationError, OSError, asyncio.TimeoutError):
+            logger.warning("Bridge lease cleanup unconfirmed")
             await terminate(self.remote, loop.time() + 7)
             pending = True
         if pending:
@@ -205,30 +303,7 @@ async def start_bridged(
     config = configurations.bridge
     if config is None:
         raise OperationError(ErrorCode.INVALID_SCOPE, "Missing Bridge config")
-    remote_addresses = parse_addresses(
-        await _remote(path, "/usr/sbin/ip", "-j", "-4", "address", "show")
-    )
-    actual_ips = {a.address for a in remote_addresses if a.up}
-    wanted = {
-        ip
-        for p in json.loads(config)["participants"]
-        for ip in p.get("whitelist-interfaces", [])
-    }
-    if not wanted <= actual_ips:
-        raise OperationError(ErrorCode.PATH_UNKNOWN, "Bridge interface not active")
-    if not preview:
-        local_route = await route_to(policy.bridge_wan_ip)
-        remote_route = parse_route(
-            await _remote(
-                path, "/usr/sbin/ip", "-j", "-4", "route", "get", policy.local_wan_ip
-            ),
-            policy.local_wan_ip,
-        )
-        if (
-            local_route.source != policy.local_wan_ip
-            or remote_route.source != policy.bridge_wan_ip
-        ):
-            raise OperationError(ErrorCode.PATH_UNKNOWN, "WAN route/interface mismatch")
+    await inspect_dds_path(policy, preview, path)
     private_directory(runtime)
     if journal is not None:
         if path.host_key is None:

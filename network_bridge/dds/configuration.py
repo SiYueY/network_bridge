@@ -9,6 +9,8 @@ from network_bridge.model import DdsIntent, ErrorCode, OperationError
 
 @dataclass(frozen=True)
 class RouterConfigs:
+    """Rendered Local and Bridge configurations for one generation."""
+
     local: str | None
     bridge: str | None
 

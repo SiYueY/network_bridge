@@ -32,7 +32,7 @@ class InstanceLock:
         self.directory = private_directory(directory)
         self.fd: int | None = None
 
-    def __enter__(self):
+    def __enter__(self) -> "InstanceLock":
         fd = os.open(
             self.directory / "instance.lock",
             os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
@@ -58,7 +58,7 @@ class InstanceLock:
         self.fd = fd
         return self
 
-    def __exit__(self, *_args) -> None:
+    def __exit__(self, *_args: object) -> None:
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
@@ -91,15 +91,13 @@ def atomic_private_write(path: Path, data: bytes) -> None:
         Path(temp).unlink(missing_ok=True)
 
 
-def write_risk_records(
-    path: Path, instance_id: str, boot_id: str, pending: list[dict]
-) -> None:
-    """Store the concrete owners' evidence; never interpret it as authority to kill."""
-    if len(pending) > 256:
-        raise OperationError(ErrorCode.RESOURCE_LIMIT, "Too many pending resources")
+def _validate_records(pending: list[dict[str, object]]) -> None:
+    """Apply the same structural validation on both read and write."""
+    seen: set[tuple[str, str]] = set()
     for record in pending:
         if (
-            set(record)
+            not isinstance(record, dict)
+            or set(record)
             != {"unit_id", "kind", "phase", "identity", "target_identity", "cleanup"}
             or record["kind"]
             not in {
@@ -115,8 +113,23 @@ def write_risk_records(
             or not isinstance(record["identity"], dict)
             or not isinstance(record["unit_id"], str)
             or not record["unit_id"]
+            or not isinstance(record["target_identity"], str)
+            or not record["target_identity"]
         ):
             raise OperationError(ErrorCode.INVALID_CONFIG, "Invalid risk record")
+        key = (record["unit_id"], record["kind"])
+        if key in seen:
+            raise OperationError(ErrorCode.INVALID_CONFIG, "Duplicate risk record")
+        seen.add(key)
+
+
+def write_risk_records(
+    path: Path, instance_id: str, boot_id: str, pending: list[dict]
+) -> None:
+    """Store the concrete owners' evidence; never interpret it as authority to kill."""
+    if len(pending) > 256:
+        raise OperationError(ErrorCode.RESOURCE_LIMIT, "Too many pending resources")
+    _validate_records(pending)
     data = json.dumps(
         {
             "schema_version": 1,
@@ -161,13 +174,14 @@ class RiskJournal:
                     or len(data["pending"]) > 256
                 ):
                     raise ValueError("Invalid journal")
+                _validate_records(data["pending"])
                 for record in data["pending"]:
                     key = (record["unit_id"], record["kind"])
                     if key in self.records or not isinstance(record["identity"], dict):
                         raise ValueError("Invalid identity")
                     self.records[key] = record
                 self.historical = bool(self.records)
-            except (ValueError, TypeError, KeyError, OSError) as exc:
+            except (ValueError, TypeError, KeyError, OSError, OperationError) as exc:
                 raise OperationError(
                     ErrorCode.CLEANUP_PENDING, "Risk journal needs manual verification"
                 ) from exc

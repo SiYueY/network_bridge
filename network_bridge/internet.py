@@ -1,6 +1,7 @@
 """Native HTTP/CONNECT proxy plus independent SSH reverse forwarding."""
 
 import asyncio
+import logging
 import os
 import re
 import sys
@@ -15,9 +16,13 @@ from network_bridge.ssh import SshPath
 from network_bridge.tcp import Forward, ForwardSpec, start_forward
 from network_bridge.terminal import Terminal
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class InternetSpec:
+    """Confirmed proxy and reverse loopback endpoints."""
+
     mode: str
     local_port: int
     reverse_port: int
@@ -28,6 +33,8 @@ class InternetSpec:
 
 @dataclass
 class InternetAccess:
+    """Own the reverse transport and only an internally created proxy."""
+
     reverse: Forward
     proxy: Child | None
 
@@ -37,7 +44,15 @@ class InternetAccess:
 
     async def stop(self) -> OpResult:
         """Stop incoming access first, then only the proxy we created."""
-        reverse = await self.reverse.stop()
+        try:
+            reverse = await self.reverse.stop()
+        except Exception as exc:
+            logger.error(
+                "Reverse proxy transport cleanup failed: %s", type(exc).__name__
+            )
+            reverse = OpResult(
+                "Unknown", error_code=ErrorCode.CLEANUP_PENDING, cleanup=Cleanup.PENDING
+            )
         proxy = OpResult("Stopped")
         if self.proxy is not None:
             proxy = await terminate(self.proxy, asyncio.get_running_loop().time() + 7)
@@ -96,7 +111,12 @@ async def start_internet(
         raise OperationError(
             ErrorCode.CONFIRMATION_REQUIRED, "Internet scope not confirmed"
         )
-    address = str(IPv4Address(spec.proxy_host))
+    try:
+        address = str(IPv4Address(spec.proxy_host))
+    except ValueError as exc:
+        raise OperationError(
+            ErrorCode.INVALID_SCOPE, "Invalid destination IPv4 address"
+        ) from exc
     proxy = None
     loop = asyncio.get_running_loop()
     try:
