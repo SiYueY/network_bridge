@@ -4,6 +4,8 @@ import asyncio
 import os
 import signal
 import termios
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from network_bridge.model import ErrorCode, OperationError
@@ -53,6 +55,43 @@ class Terminal:
 
     def __init__(self) -> None:
         self._busy = False
+
+    @contextmanager
+    def authentication(self) -> Iterator[Callable[[int], None]]:
+        """Hold the real TTY only during explicit native authentication.
+
+        The native owner must be established before leaving this context.
+        The returned callback grants its group the foreground before exec.
+        """
+        if self._busy:
+            raise OperationError(ErrorCode.BUSY, "Terminal is already in use")
+        self._busy = True
+        fd = None
+        settings = None
+        foreground = os.getpgrp()
+        try:
+            fd = os.open("/dev/tty", os.O_RDWR | os.O_CLOEXEC)
+            if os.tcgetpgrp(fd) != foreground or not all(
+                os.isatty(i) for i in (0, 1, 2)
+            ):
+                raise OperationError(
+                    ErrorCode.INVALID_SCOPE, "No foreground controlling TTY"
+                )
+            settings = termios.tcgetattr(fd)
+            yield lambda group: _foreground(fd, group)
+        except OSError as exc:
+            raise OperationError(
+                ErrorCode.INVALID_SCOPE, "Native authentication TTY unavailable"
+            ) from exc
+        finally:
+            try:
+                if fd is not None and settings is not None:
+                    _foreground(fd, foreground)
+                    termios.tcsetattr(fd, termios.TCSANOW, settings)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                self._busy = False
 
     async def run(
         self, argv: tuple[str, ...], env: dict[str, str] | None = None

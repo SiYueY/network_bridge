@@ -465,6 +465,234 @@ async def restart_cases() -> None:
                 assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
 
 
+async def local_shell_case():
+    """Native TTY gets only the selected live DDS environment."""
+    from network_bridge.model import Cleanup, ErrorCode, Profile
+    from network_bridge.recovery import InstanceLock, RiskJournal
+    from network_bridge.session import (
+        Confirmation,
+        DdsSpec,
+        LocalShellRequest,
+        PreparedOperation,
+        Session,
+    )
+
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        with InstanceLock(work / "state"):
+            session = Session(RiskJournal(work / "state"))
+            policy = DdsIntent(90, "127.0.0.1")
+            artifact = Path("/router/ddsrouter-2.3.0-humble-amd64.AppImage")
+            await session.select(Profile("direct", (), dds=policy))
+            spec = DdsSpec(policy, artifact, work, False, True, True)
+            prepared = await session.prepare(spec)
+            assert isinstance(prepared, PreparedOperation), prepared
+            result = await session.start(
+                prepared.request_id,
+                Confirmation(prepared.request_id, prepared.session_id, prepared.scope),
+            )
+            assert result.state == "Ready", result
+            uid = result.unit_id
+            os.environ["ROS_DOMAIN_ID"] = "199"
+            os.environ["ROS_STATIC_PEERS"] = "fixture"
+            os.environ["PS1"] = "NB-DDS-PROMPT> "
+            shell = LocalShellRequest(Path("/bin/sh"), uid, "humble")
+            try:
+                prepared = await session.prepare(shell)
+                assert isinstance(prepared, PreparedOperation), prepared
+                result = await session.start(
+                    prepared.request_id,
+                    Confirmation(
+                        prepared.request_id, prepared.session_id, prepared.scope
+                    ),
+                )
+                assert result.state == "Exited", result
+                assert (
+                    os.environ["ROS_DOMAIN_ID"] == "199"
+                    and os.environ["ROS_STATIC_PEERS"] == "fixture"
+                )
+                assert session.snapshot().units[0].unit_id == uid
+                stopped = await session.stop(uid)
+                assert (
+                    stopped.cleanup is Cleanup.CONFIRMED
+                    and "no longer valid" in stopped.message
+                )
+                assert (
+                    await session.prepare(shell)
+                ).error_code is ErrorCode.INVALID_SCOPE
+                return 0
+            finally:
+                assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
+
+
+async def path_loss_case():
+    """Host fixture disconnects only the disposable Bridge LAN, retaining WAN."""
+    from network_bridge.model import Cleanup, ErrorCode, Profile
+    from network_bridge.recovery import InstanceLock, RiskJournal
+    from network_bridge.session import (
+        Confirmation,
+        DdsSpec,
+        MappingSpec,
+        PreparedOperation,
+        Session,
+    )
+    from network_bridge.tcp import ForwardSpec
+
+    bwan, blan = os.environ["BWAN"], os.environ["BLAN"]
+    lwan = (await route_to(bwan)).source
+    policy = DdsIntent(90, blan, bridge_wan_ip=bwan, local_wan_ip=lwan)
+    artifact = Path("/router/ddsrouter-2.3.0-humble-amd64.AppImage")
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        known = work / "known_hosts"
+        known.write_text(f"[{bwan}]:2222 " + Path("/keys/host.pub").read_text())
+        known.chmod(0o600)
+        host = Host(bwan, "root", 2222, "/keys/key")
+        path = write_config(work / "ssh.conf", "nb-bridge", host, bwan, known)
+        with InstanceLock(work / "state"):
+            journal = RiskJournal(work / "state")
+            session = Session(journal)
+            await session.select(Profile("bridged", (), bridge=host, dds=policy))
+
+            async def activate(spec):
+                prepared = await session.prepare(spec)
+                assert isinstance(prepared, PreparedOperation), prepared
+                result = await session.start(
+                    prepared.request_id,
+                    Confirmation(
+                        prepared.request_id, prepared.session_id, prepared.scope
+                    ),
+                )
+                assert result.state == "Ready", result
+                return result.unit_id
+
+            async def check_mapping():
+                reader, writer = await asyncio.open_connection("127.0.0.1", 19422)
+                try:
+                    assert (await asyncio.wait_for(reader.readline(), 3)).startswith(
+                        b"SSH-2.0-"
+                    )
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            try:
+                uid = await activate(
+                    DdsSpec(policy, artifact, work, False, True, True, path, artifact)
+                )
+                mapping = await activate(
+                    MappingSpec(
+                        path, ForwardSpec("local", 19422, "127.0.0.1", 2222), "bridge"
+                    )
+                )
+                await check_mapping()
+                print("FIXTURE_READY_FOR_LAN_DISCONNECT", flush=True)
+                deadline = asyncio.get_running_loop().time() + 15
+                while asyncio.get_running_loop().time() < deadline:
+                    if all(unit.unit_id != uid for unit in session.snapshot().units):
+                        break
+                    await asyncio.sleep(0.1)
+                else:
+                    raise AssertionError(session.snapshot())
+                assert (
+                    session.snapshot().last_failure.error_code is ErrorCode.PATH_UNKNOWN
+                )
+                assert not journal.records and not session.snapshot().pending
+                assert session.snapshot().units[0].unit_id == mapping
+                await check_mapping()
+                print(
+                    "REAL LAN LOSS: DDS withdrawn, SSH mapping remains live, risk records 0",
+                    flush=True,
+                )
+            finally:
+                assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
+
+
+async def qos_loss_case():
+    """Real non-VOLATILE writer violates the explicitly confirmed reclaim scope."""
+    from network_bridge.model import Cleanup, ErrorCode, Profile
+    from network_bridge.recovery import InstanceLock, RiskJournal
+    from network_bridge.session import Confirmation, DdsSpec, PreparedOperation, Session
+
+    policy = DdsIntent(
+        90,
+        "127.0.0.1",
+        filtering="allowlist",
+        reclaim=True,
+        allowlist=(
+            TopicRule("rt/nb_lab/low_state", "h10_w::msg::dds_::LowState_"),
+            TopicRule("rt/nb_lab/low_cmd", "h10_w::msg::dds_::LowCmd_"),
+        ),
+    )
+    artifact = Path("/router/ddsrouter-2.3.0-humble-amd64.AppImage")
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        with InstanceLock(work / "state"):
+            journal = RiskJournal(work / "state")
+            session = Session(journal)
+            await session.select(Profile("direct", (), dds=policy))
+            spec = DdsSpec(
+                policy, artifact, work, False, True, True, stable_volatile=True
+            )
+            prepared = await session.prepare(spec)
+            assert isinstance(prepared, PreparedOperation), prepared
+            result = await session.start(
+                prepared.request_id,
+                Confirmation(prepared.request_id, prepared.session_id, prepared.scope),
+            )
+            assert result.state == "Ready", result
+            handle = session._units[result.unit_id].handle
+            loop = asyncio.get_running_loop()
+            probe = asyncio.create_task(
+                run(
+                    ("/fixture/native-tl", "A", "90", "127.0.0.1", "100", "3"),
+                    loop.time() + 6,
+                    {**os.environ, "LD_LIBRARY_PATH": "/exact/lib"},
+                )
+            )
+            try:
+                deadline = loop.time() + 10
+                while session.snapshot().units and loop.time() < deadline:
+                    await asyncio.sleep(0.05)
+                assert not session.snapshot().units and not journal.records, (
+                    session.snapshot()
+                )
+                assert (
+                    session.snapshot().last_failure.error_code
+                    is ErrorCode.ECHO_INCOMPLETE
+                )
+                assert b"TRANSIENT_LOCAL" in handle.child.stdout, bytes(
+                    handle.child.stdout
+                )[-2000:]
+                await probe
+                print(
+                    "REAL TRANSIENT_LOCAL WRITER: reclaim violation withdrawn, risk records 0",
+                    flush=True,
+                )
+            finally:
+                await asyncio.gather(probe, return_exceptions=True)
+                assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
+
+
 if __name__ == "__main__":
-    cases = {"--configuration": configuration_cases, "--restart": restart_cases}
-    asyncio.run(cases[sys.argv[1]]() if len(sys.argv) == 2 else main())
+    cases = {
+        "--configuration": configuration_cases,
+        "--restart": restart_cases,
+        "--path-loss": path_loss_case,
+        "--qos-loss": qos_loss_case,
+    }
+    if sys.argv[1:] == ["--local-shell"]:
+        from integration_native import tty_test
+
+        tty_test(
+            local_shell_case,
+            b"NB-DDS-PROMPT>",
+            b'test "$ROS_DOMAIN_ID" = 42 && test -f "$FASTRTPS_DEFAULT_PROFILES_FILE" && test -z "${ROS_STATIC_PEERS+x}" && printf "DDS-SHELL-%s\\n" OK; exit\n',
+            b"DDS-SHELL-OK",
+        )
+        print(
+            "DDS local native Shell, child-only environment and expiry: PASS",
+            flush=True,
+        )
+    else:
+        asyncio.run(cases[sys.argv[1]]() if len(sys.argv) == 2 else main())

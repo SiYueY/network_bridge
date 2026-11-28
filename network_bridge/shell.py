@@ -10,11 +10,19 @@ from network_bridge.terminal import Terminal
 
 
 async def open_remote(
-    terminal: Terminal, path: SshPath, proxy_port: int | None = None
+    terminal: Terminal,
+    path: SshPath,
+    proxy_port: int | None = None,
+    *,
+    trust: bool = False,
 ) -> int:
     """Use OpenSSH's own TTY and authentication, with an optional fixed proxy URI."""
-    argv = build_argv(path, "shell", batch=False) + (path.alias,)
+    argv = build_argv(path, "shell", batch=False, trust=trust) + (path.alias,)
     if proxy_port is not None:
+        if trust:
+            raise OperationError(
+                ErrorCode.INVALID_SCOPE, "Trust establishment cannot use proxy shell"
+            )
         if type(proxy_port) is not int or not 1 <= proxy_port <= 65535:
             raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid proxy port")
         uri = f"http://127.0.0.1:{proxy_port}"

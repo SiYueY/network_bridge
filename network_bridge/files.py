@@ -7,7 +7,7 @@ import re
 import shutil
 import stat
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
@@ -18,11 +18,14 @@ from network_bridge.ssh import SshPath, build_argv
 from network_bridge.terminal import Terminal
 
 
-async def open_native(terminal: Terminal, path: SshPath, rate_kbit: int) -> int:
+async def open_native(
+    terminal: Terminal, path: SshPath, rate_kbit: int, *, trust: bool = False
+) -> int:
     """Native SFTP provides its own browsing, progress and authentication."""
     _rate(rate_kbit)
     return await terminal.run(
-        build_argv(path, "sftp", batch=False) + ("-l", str(rate_kbit), path.alias)
+        build_argv(path, "sftp", batch=False, trust=trust)
+        + ("-l", str(rate_kbit), path.alias)
     )
 
 
@@ -69,7 +72,9 @@ def _identity(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _digest(path: Path, expected_size: int) -> tuple[str, tuple[int, ...]]:
+def _digest(
+    path: Path, expected_size: int, prefix_size: int | None = None
+) -> tuple[str, tuple[int, ...]]:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
@@ -77,9 +82,16 @@ def _digest(path: Path, expected_size: int) -> tuple[str, tuple[int, ...]]:
             raise OperationError(
                 ErrorCode.VERIFY_FAILED, "Unexpected file type or size"
             )
+        remaining = expected_size if prefix_size is None else prefix_size
+        if not 0 <= remaining <= expected_size:
+            raise OperationError(ErrorCode.VERIFY_FAILED, "Invalid prefix size")
         digest = hashlib.sha256()
-        while chunk := stream.read(1024 * 1024):
+        while remaining:
+            chunk = stream.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise OperationError(ErrorCode.VERIFY_FAILED, "Short file observation")
             digest.update(chunk)
+            remaining -= len(chunk)
         after = os.fstat(stream.fileno())
     if _identity(before) != _identity(after) or _identity(after) != _identity(
         path.lstat()
@@ -100,6 +112,84 @@ class TransferSpec:
     hardlink_confirmed: bool = False
     same_object_confirmed: bool = False
     timeout: float = 120
+    resume: bool = False
+
+
+@dataclass(frozen=True)
+class PartialTransfer:
+    """One in-memory owned stage; never reconstruct this from a persisted journal."""
+
+    direction: str
+    spec: TransferSpec
+    target: tuple
+    stage_dir: str
+    unit_id: str
+    source_identity: tuple[int, ...] | None = None
+    source_digest: str | None = None
+    local_directory: tuple[int, int] | None = None
+    previous: tuple[int, ...] | None = None
+
+
+@dataclass
+class ResumeSlot:
+    partial: PartialTransfer | None = None
+
+
+def _target(path: SshPath) -> tuple:
+    if path.host_key is None or path.host is None or path.address is None:
+        raise OperationError(
+            ErrorCode.HOST_KEY_UNTRUSTED, "Resume requires a verified target identity"
+        )
+    return path.host, path.address, path.entry_address, path.host_key
+
+
+def _partial(
+    slot: ResumeSlot | None,
+    path: SshPath,
+    spec: TransferSpec,
+    direction: str,
+    unit_id: str,
+) -> PartialTransfer | None:
+    if slot is None or slot.partial is None:
+        return None
+    partial = slot.partial
+    if not spec.resume or (
+        partial.direction,
+        partial.spec,
+        partial.target,
+        partial.unit_id,
+    ) != (direction, spec, _target(path), unit_id):
+        raise OperationError(
+            ErrorCode.IDENTITY_MISMATCH,
+            "Partial belongs to another operation or target",
+        )
+    return partial
+
+
+def _stage_identity(path: Path) -> tuple[int, int]:
+    info = path.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        raise OperationError(
+            ErrorCode.PATH_UNSAFE, "Partial directory is not private and owned"
+        )
+    return info.st_dev, info.st_ino
+
+
+async def _verified_prefix(partial: Path, source: Path, size: int) -> int:
+    length = partial.lstat().st_size
+    if not 0 <= length <= size:
+        raise OperationError(
+            ErrorCode.VERIFY_FAILED, "Partial exceeds confirmed source size"
+        )
+    observed, _ = await asyncio.to_thread(_digest, partial, length)
+    expected, _ = await asyncio.to_thread(_digest, source, size, length)
+    if observed != expected:
+        raise OperationError(ErrorCode.VERIFY_FAILED, "Partial prefix mismatch")
+    return length
 
 
 def _preflight(spec: TransferSpec, *, upload: bool) -> None:
@@ -108,6 +198,7 @@ def _preflight(spec: TransferSpec, *, upload: bool) -> None:
     _local_path(spec.local_path, upload)
     if (
         not spec.stable_trusted
+        or type(spec.resume) is not bool
         or type(spec.expected_size) is not int
         or spec.expected_size < 0
         or type(spec.target_space) is not int
@@ -211,6 +302,7 @@ async def upload(
     *,
     journal: RiskJournal | None = None,
     unit_id: str = "",
+    resume_slot: ResumeSlot | None = None,
 ) -> OpResult:
     """Verify a remote stage, then commit by trusted no-clobber hardlink.
 
@@ -221,12 +313,32 @@ async def upload(
     digest, identity = await asyncio.to_thread(
         _digest, spec.local_path, spec.expected_size
     )
-    stage_dir = str(PurePosixPath(spec.target_path).parent / (".nb-" + uuid4().hex))
+    partial = _partial(resume_slot, path, spec, "upload", unit_id)
+    if spec.resume and resume_slot is None:
+        raise OperationError(
+            ErrorCode.INVALID_SCOPE, "Resume requires a current Session slot"
+        )
+    if spec.resume:
+        target_identity = _target(path)
+    else:
+        target_identity = ()
+    if partial and (
+        partial.source_identity != identity or partial.source_digest != digest
+    ):
+        raise OperationError(
+            ErrorCode.IDENTITY_MISMATCH, "Upload source changed since partial creation"
+        )
+    stage_dir = (
+        partial.stage_dir
+        if partial
+        else str(PurePosixPath(spec.target_path).parent / (".nb-" + uuid4().hex))
+    )
     stage = stage_dir + "/payload"
     commit, verification = "not_committed", "not_verified"
-    owned = False
+    owned = partial is not None
+    stage_ready = owned
     cleanup = Cleanup.CONFIRMED
-    if journal is not None:
+    if journal is not None and partial is None:
         if path.host_key is None:
             raise OperationError(
                 ErrorCode.HOST_KEY_UNTRUSTED,
@@ -260,31 +372,56 @@ async def upload(
     error = None
     temp = Path(tempfile.mkdtemp(prefix=".nb-check-", dir=spec.local_path.parent))
     native_pending = False
+    local_pending = False
+    if partial:
+        resume_slot.partial = None
     try:
         check = temp / "check"
         try:
-            result = await _batch(path, spec, "mkdir " + _arg(stage_dir), deadline)
-            if result.timeout or result.returncode or result.truncated:
-                return _failure(
-                    OperationError(
-                        ErrorCode.CLEANUP_PENDING, "Stage creation not confirmed"
-                    ),
-                    commit,
-                    verification,
-                    Cleanup.PENDING,
-                    (stage_dir,),
+            if not partial:
+                result = await _batch(path, spec, "mkdir " + _arg(stage_dir), deadline)
+                if result.timeout or result.returncode or result.truncated:
+                    return _failure(
+                        OperationError(
+                            ErrorCode.CLEANUP_PENDING, "Stage creation not confirmed"
+                        ),
+                        commit,
+                        verification,
+                        Cleanup.PENDING,
+                        (stage_dir,),
+                    )
+                owned = True
+                record()
+                _check(
+                    await _batch(path, spec, "chmod 700 " + _arg(stage_dir), deadline)
                 )
-            owned = True
-            record()
-            _check(await _batch(path, spec, "chmod 700 " + _arg(stage_dir), deadline))
-            _check(
-                await _batch(
-                    path,
-                    spec,
-                    "put " + _arg(str(spec.local_path)) + " " + _arg(stage),
-                    deadline,
+                stage_ready = True
+                verb = "put"
+                length = 0
+            else:
+                _check(
+                    await _batch(
+                        path,
+                        spec,
+                        "get " + _arg(stage) + " " + _arg(str(check)),
+                        deadline,
+                        check,
+                    )
                 )
-            )
+                length = await _verified_prefix(
+                    check, spec.local_path, spec.expected_size
+                )
+                check.unlink()
+                verb = "reput"
+            if not partial or length < spec.expected_size:
+                _check(
+                    await _batch(
+                        path,
+                        spec,
+                        verb + " " + _arg(str(spec.local_path)) + " " + _arg(stage),
+                        deadline,
+                    )
+                )
             _check(
                 await _batch(
                     path,
@@ -364,6 +501,17 @@ async def upload(
             error = OperationError(ErrorCode.CANCELED, "Upload canceled")
             if not owned:
                 cleanup = Cleanup.PENDING
+            elif spec.resume and stage_ready and commit == "not_committed":
+                resume_slot.partial = PartialTransfer(
+                    "upload",
+                    spec,
+                    target_identity,
+                    stage_dir,
+                    unit_id,
+                    identity,
+                    digest,
+                )
+                cleanup = Cleanup.PENDING
         finally:
             if owned and commit != "unknown" and cleanup is Cleanup.CONFIRMED:
                 try:
@@ -380,49 +528,142 @@ async def upload(
                     )
                     if journal is not None:
                         journal.finish(unit_id, "managed_stage")
-                except OperationError:
+                except (OperationError, OSError):
                     cleanup = Cleanup.PENDING
             elif owned:
                 cleanup = Cleanup.PENDING
     finally:
         if not native_pending:
-            shutil.rmtree(temp)
+            try:
+                shutil.rmtree(temp)
+            except OSError:
+                local_pending = True
+    retained = (stage_dir,) if cleanup is Cleanup.PENDING else ()
+    if native_pending or local_pending:
+        retained += (str(temp),)
+        cleanup = Cleanup.PENDING
     if error is not None:
-        retained = (stage_dir,) if cleanup is Cleanup.PENDING else ()
-        if native_pending:
-            retained += (str(temp),)
         return _failure(error, commit, verification, cleanup, retained)
     return OpResult(
         "Committed",
         cleanup=cleanup,
-        retained_artifacts=(stage_dir,) if cleanup is Cleanup.PENDING else (),
+        retained_artifacts=retained,
         commit=commit,
         verification=verification,
     )
 
 
-async def download(path: SshPath, spec: TransferSpec) -> OpResult:
+async def download(
+    path: SshPath,
+    spec: TransferSpec,
+    *,
+    journal: RiskJournal | None = None,
+    unit_id: str = "",
+    resume_slot: ResumeSlot | None = None,
+) -> OpResult:
     """Read a stable remote file twice and atomically commit a local verified stage."""
     _preflight(spec, upload=False)
     deadline = asyncio.get_running_loop().time() + spec.timeout
     target = spec.local_path
     previous = _identity(target.lstat()) if target.exists() else None
+    partial = _partial(resume_slot, path, spec, "download", unit_id)
+    if spec.resume and resume_slot is None:
+        raise OperationError(
+            ErrorCode.INVALID_SCOPE, "Resume requires a current Session slot"
+        )
+    target_identity = _target(path) if spec.resume else ()
+    if partial and previous != partial.previous:
+        raise OperationError(
+            ErrorCode.IDENTITY_MISMATCH, "Local target changed since partial creation"
+        )
     commit, verification = "not_committed", "not_verified"
-    temp = Path(tempfile.mkdtemp(prefix=".nb-download-", dir=target.parent))
+    if partial:
+        temp = Path(partial.stage_dir)
+        if _stage_identity(temp) != partial.local_directory:
+            raise OperationError(
+                ErrorCode.IDENTITY_MISMATCH, "Local partial directory changed"
+            )
+    else:
+        temp = Path(tempfile.mkdtemp(prefix=".nb-download-", dir=target.parent))
+    directory_identity = _stage_identity(temp)
+    if journal is not None and spec.resume and partial is None:
+        try:
+            journal.begin(
+                unit_id,
+                "managed_stage",
+                {
+                    "direction": "download",
+                    "stage": str(temp),
+                    "target": str(target),
+                    "commit": commit,
+                },
+                path.host_key,
+            )
+            journal.owned(
+                unit_id,
+                "managed_stage",
+                {
+                    "direction": "download",
+                    "stage": str(temp),
+                    "target": str(target),
+                    "commit": commit,
+                    "directory": directory_identity,
+                },
+            )
+        except (OperationError, OSError) as exc:
+            try:
+                shutil.rmtree(temp)
+                journal.finish(unit_id, "managed_stage")
+            except (OperationError, OSError):
+                return _failure(
+                    OperationError(ErrorCode.CLEANUP_PENDING, str(exc)),
+                    commit,
+                    verification,
+                    Cleanup.PENDING,
+                    (str(temp),),
+                )
+            raise
+    if partial:
+        resume_slot.partial = None
     native_pending = False
+    retained = False
+    result = None
     try:
         stage, check = temp / "stage", temp / "check"
         try:
-            for file in (stage, check):
+            if partial:
+                check.unlink(missing_ok=True)
                 _check(
                     await _batch(
                         path,
                         spec,
-                        "get " + _arg(spec.target_path) + " " + _arg(str(file)),
+                        "get " + _arg(spec.target_path) + " " + _arg(str(check)),
                         deadline,
-                        file,
+                        check,
                     )
                 )
+                length = await _verified_prefix(stage, check, spec.expected_size)
+                if length < spec.expected_size:
+                    _check(
+                        await _batch(
+                            path,
+                            spec,
+                            "reget " + _arg(spec.target_path) + " " + _arg(str(stage)),
+                            deadline,
+                            stage,
+                        )
+                    )
+            else:
+                for file in (stage, check):
+                    _check(
+                        await _batch(
+                            path,
+                            spec,
+                            "get " + _arg(spec.target_path) + " " + _arg(str(file)),
+                            deadline,
+                            file,
+                        )
+                    )
             a, _ = await asyncio.to_thread(_digest, stage, spec.expected_size)
             b, _ = await asyncio.to_thread(_digest, check, spec.expected_size)
             if a != b:
@@ -440,6 +681,7 @@ async def download(path: SshPath, spec: TransferSpec) -> OpResult:
             else:
                 os.link(stage, target, follow_symlinks=False)
             commit = "committed"
+            verification = "not_verified"
             fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
             try:
                 os.fsync(fd)
@@ -457,7 +699,7 @@ async def download(path: SshPath, spec: TransferSpec) -> OpResult:
                     ErrorCode.VERIFY_FAILED, "Committed content mismatch"
                 )
         except OSError as exc:
-            return _failure(
+            result = _failure(
                 OperationError(ErrorCode.PATH_UNSAFE, str(exc)),
                 commit,
                 verification,
@@ -466,7 +708,7 @@ async def download(path: SshPath, spec: TransferSpec) -> OpResult:
         except OperationError as exc:
             native_pending = exc.code is ErrorCode.CLEANUP_PENDING
             cleanup = Cleanup.PENDING if native_pending else Cleanup.CONFIRMED
-            return _failure(
+            result = _failure(
                 exc,
                 commit,
                 verification,
@@ -474,13 +716,77 @@ async def download(path: SshPath, spec: TransferSpec) -> OpResult:
                 (str(temp),) if native_pending else (),
             )
         except asyncio.CancelledError:
-            return _failure(
+            if spec.resume and commit == "not_committed" and stage.exists():
+                resume_slot.partial = PartialTransfer(
+                    "download",
+                    spec,
+                    target_identity,
+                    str(temp),
+                    unit_id,
+                    local_directory=directory_identity,
+                    previous=previous,
+                )
+                retained = True
+            result = _failure(
                 OperationError(ErrorCode.CANCELED, "Download canceled"),
                 commit,
                 verification,
-                Cleanup.CONFIRMED,
+                Cleanup.PENDING if retained else Cleanup.CONFIRMED,
+                (str(temp),) if retained else (),
             )
     finally:
-        if not native_pending:
-            shutil.rmtree(temp)
-    return OpResult("Committed", commit=commit, verification=verification)
+        if not native_pending and not retained:
+            try:
+                if _stage_identity(temp) != directory_identity:
+                    raise OperationError(
+                        ErrorCode.IDENTITY_MISMATCH, "Local stage changed"
+                    )
+                shutil.rmtree(temp)
+                if journal is not None and spec.resume:
+                    journal.finish(unit_id, "managed_stage")
+            except (OperationError, OSError):
+                result = replace(
+                    result
+                    or OpResult("Committed", commit=commit, verification=verification),
+                    cleanup=Cleanup.PENDING,
+                    retained_artifacts=(str(temp),),
+                )
+    return result or OpResult("Committed", commit=commit, verification=verification)
+
+
+async def discard_partial(
+    path: SshPath, slot: ResumeSlot, journal: RiskJournal | None
+) -> None:
+    """Discard only a current Session's pre-commit owned stage after target verification."""
+    partial = slot.partial
+    if partial is None:
+        return
+    if _target(path) != partial.target:
+        raise OperationError(
+            ErrorCode.IDENTITY_MISMATCH, "Partial target identity changed"
+        )
+    if partial.direction == "upload":
+        deadline = asyncio.get_running_loop().time() + 10
+        _check(
+            await _batch(
+                path,
+                partial.spec,
+                "rm " + _arg(partial.stage_dir + "/payload"),
+                deadline,
+            )
+        )
+        _check(
+            await _batch(
+                path, partial.spec, "rmdir " + _arg(partial.stage_dir), deadline
+            )
+        )
+    else:
+        directory = Path(partial.stage_dir)
+        if _stage_identity(directory) != partial.local_directory:
+            raise OperationError(
+                ErrorCode.IDENTITY_MISMATCH, "Partial directory identity changed"
+            )
+        shutil.rmtree(directory)
+    if journal is not None:
+        journal.finish(partial.unit_id, "managed_stage")
+    slot.partial = None

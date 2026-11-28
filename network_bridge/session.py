@@ -15,7 +15,14 @@ from network_bridge.dds.access import DirectAccess, start_direct, verify_artifac
 from network_bridge.dds.bridge import BridgedAccess, start_bridged
 from network_bridge.dds.discovery import volatile_scope
 from network_bridge.dds.environment import child_environment, write_environment
-from network_bridge.files import TransferSpec, download, open_native, upload
+from network_bridge.files import (
+    ResumeSlot,
+    TransferSpec,
+    discard_partial,
+    download,
+    open_native,
+    upload,
+)
 from network_bridge.internet import InternetAccess, InternetSpec, start_internet
 from network_bridge.model import (
     Cleanup,
@@ -205,6 +212,8 @@ class Session:
         self._terminal = Terminal()
         self._tasks: dict[str, _ActiveTask] = {}
         self._last_failure: OpResult | None = None
+        self._resume = ResumeSlot()
+        self._resume_request: ManagedFileRequest | None = None
 
     async def select(self, profile: Profile) -> OpResult:
         try:
@@ -460,6 +469,15 @@ class Session:
             return facts
         raise OperationError(ErrorCode.INVALID_SCOPE, "Unsupported operation")
 
+    def _resuming(self, spec: OperationSpec) -> bool:
+        partial = self._resume.partial
+        return (
+            partial is not None
+            and spec == self._resume_request
+            and len(self._pending) == 1
+            and self._pending[0].unit_id == partial.unit_id
+        )
+
     async def prepare(self, spec: OperationSpec) -> PreparedOperation | OpResult:
         """Read the effective scope without starting any data-plane resource."""
         async with self._lock:
@@ -468,7 +486,7 @@ class Session:
                 or self._stopping
                 or self._starting
                 or self._request
-                or self._pending
+                or (self._pending and not self._resuming(spec))
             ):
                 return _failure(
                     ErrorCode.BUSY,
@@ -591,9 +609,16 @@ class Session:
                             spec.transfer,
                             journal=self._journal,
                             unit_id=unit_id,
+                            resume_slot=self._resume if spec.transfer.resume else None,
                         )
                     else:
-                        result = await download(management.path, spec.transfer)
+                        result = await download(
+                            management.path,
+                            spec.transfer,
+                            journal=self._journal,
+                            unit_id=unit_id,
+                            resume_slot=self._resume if spec.transfer.resume else None,
+                        )
                 finally:
                     cleanup = Cleanup.CONFIRMED
                     if management is not None:
@@ -609,6 +634,12 @@ class Session:
                                 "Managed transport cleanup unverified",
                             )
                         result = replace(result, cleanup=Cleanup.PENDING)
+                        # An unverified prior transport prevents any automatic reuse.
+                        self._resume_request = None
+                    elif spec.transfer.resume:
+                        self._resume_request = (
+                            spec if self._resume.partial is not None else None
+                        )
                 return result
             if status == 0:
                 return OpResult(
@@ -664,7 +695,7 @@ class Session:
             try:
                 result = await asyncio.shield(task)
             except asyncio.CancelledError:
-                task.cancel()
+                active.cancel()
                 try:
                     result = await task
                 except asyncio.CancelledError:
@@ -677,6 +708,16 @@ class Session:
                 session_id=prepared.session_id,
                 unit_id=unit_id,
             )
+            if isinstance(spec, ManagedFileRequest) and spec.transfer.resume:
+                # Keep prior Pending evidence if identity validation refused to consume
+                # its stage; replace it only when the continuation owns the result.
+                if (
+                    self._resume.partial is None
+                    or result.cleanup is not Cleanup.CONFIRMED
+                ):
+                    self._pending[:] = [
+                        p for p in self._pending if p.unit_id != unit_id
+                    ]
             if result.cleanup is not Cleanup.CONFIRMED:
                 self._pending.append(result)
             return result
@@ -725,7 +766,7 @@ class Session:
             self._active_request = request
         prepared = request.prepared
         spec = prepared.scope.spec
-        unit_id = uuid4().hex
+        unit_id = self._resume.partial.unit_id if self._resuming(spec) else uuid4().hex
         handle = None
         management = None
         management_work = None
@@ -1130,6 +1171,41 @@ class Session:
                     self._pending.append(result)
             return result
 
+    async def _discard_resume(self) -> None:
+        partial, spec = self._resume.partial, self._resume_request
+        if partial is None or spec is None:
+            return
+        try:
+            work = Path(
+                tempfile.mkdtemp(prefix="discard-", dir=spec.path.config.parent)
+            )
+        except OSError:
+            return
+        management = None
+        confirmed = False
+        try:
+            management = await acquire_management(
+                replace(spec.path, control=work / "ctl")
+            )
+            await discard_partial(management.path, self._resume, self._journal)
+            confirmed = True
+        except (OperationError, OSError):
+            # Keep the original stage evidence and never infer a missing final path.
+            confirmed = False
+        finally:
+            if management is not None:
+                result = await release_management(management)
+                confirmed = confirmed and result.cleanup is Cleanup.CONFIRMED
+            try:
+                work.rmdir()
+            except OSError:
+                confirmed = False
+        if confirmed:
+            self._pending[:] = [
+                p for p in self._pending if p.unit_id != partial.unit_id
+            ]
+            self._resume_request = None
+
     async def disconnect(self) -> OpResult:
         async with self._lock:
             self._stopping = True
@@ -1148,6 +1224,7 @@ class Session:
             )
         if starting is not None:
             await asyncio.shield(starting)
+        await self._discard_resume()
         for uid in tuple(self._units):
             await self.stop(uid)
         async with self._lock:

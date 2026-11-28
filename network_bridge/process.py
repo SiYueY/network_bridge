@@ -67,25 +67,27 @@ async def spawn(
     pipe_stdin: bool = False,
     stdout_consumer: Callable[[bytes], None] | None = None,
     parent_death: bool = False,
+    foreground: Callable[[int], None] | None = None,
 ) -> Child:
     """Launch native argv in its own group; never invoke a shell."""
     if not argv or not Path(argv[0]).is_absolute() or io_mode != "pipe":
         raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid process command")
-    read_fd = None
-    if parent_death:
+    read_fd = write_fd = None
+    if parent_death or foreground is not None:
         read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
-        try:
-            os.write(write_fd, b"N")
-        finally:
-            os.close(write_fd)
         argv = (
             sys.executable,
             "-I",
             str(Path(__file__).with_name("_exec_child.py")),
             str(os.getpid()),
             str(read_fd),
+            "tty" if foreground is not None else "session",
             *argv,
         )
+        if foreground is None:
+            os.write(write_fd, b"N")
+    child = None
+    group_ready = foreground is None
     try:
         launch = asyncio.create_task(
             asyncio.create_subprocess_exec(
@@ -97,7 +99,7 @@ async def spawn(
                 else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
+                start_new_session=foreground is None,
                 pass_fds=() if read_fd is None else (read_fd,),
             )
         )
@@ -105,18 +107,51 @@ async def spawn(
             process = await asyncio.shield(launch)
         except asyncio.CancelledError:
             process = await launch
-            await terminate(
-                _own(process, stdout_consumer), asyncio.get_running_loop().time() + 7
-            )
+            child = _own(process, stdout_consumer)
             raise
-        return _own(process, stdout_consumer)
-    except OSError as exc:
-        raise OperationError(
-            ErrorCode.START_FAILED, "Native process launch failed"
-        ) from exc
+        child = _own(process, stdout_consumer)
+        if foreground is not None:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 3
+            while loop.time() < deadline and process.returncode is None:
+                try:
+                    group_ready = os.getpgid(process.pid) == process.pid
+                except ProcessLookupError:
+                    break
+                if group_ready:
+                    foreground(process.pid)
+                    os.write(write_fd, b"N")
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                raise OperationError(
+                    ErrorCode.START_FAILED, "TTY process group not established"
+                )
+            if not group_ready:
+                raise OperationError(
+                    ErrorCode.START_FAILED, "TTY child exited during handoff"
+                )
+        return child
+    except BaseException as exc:
+        if child is not None:
+            if not group_ready and child.process.returncode is None:
+                # Before exec gate opens, only the direct wrapper exists.
+                try:
+                    child.process.terminate()
+                except ProcessLookupError:
+                    pass
+            result = await terminate(child, asyncio.get_running_loop().time() + 7)
+            if result.cleanup is not Cleanup.CONFIRMED:
+                raise OperationError(ErrorCode.CLEANUP_PENDING, result.message) from exc
+        if isinstance(exc, OSError):
+            raise OperationError(
+                ErrorCode.START_FAILED, "Native process launch failed"
+            ) from exc
+        raise
     finally:
-        if read_fd is not None:
-            os.close(read_fd)
+        for fd in (read_fd, write_fd):
+            if fd is not None:
+                os.close(fd)
 
 
 def group_exists(group: int) -> bool:

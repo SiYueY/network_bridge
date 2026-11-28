@@ -421,6 +421,241 @@ async def main(work, path, file_path, known):
         assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
     print("Session managed task and durable stage cleanup: PASS", flush=True)
 
+    await resume_cases(work, file_path)
+    await denied_hardlink(work, path, file_path, known)
+
+
+async def resume_cases(work, file_path):
+    """Use one real Session; resume only after a verified partial cancellation."""
+    from network_bridge.recovery import InstanceLock, RiskJournal
+
+    source = work / "resume-source"
+    source.write_bytes(bytes(range(256)) * 1024)
+    target = work / "resume-upload"
+    base = TransferSpec(
+        source,
+        str(target),
+        512,
+        source.stat().st_size,
+        10_000_000,
+        True,
+        hardlink_confirmed=True,
+        same_object_confirmed=True,
+        resume=True,
+    )
+    with InstanceLock(work / "resume-state"):
+        journal = RiskJournal(work / "resume-state")
+        session = Session(journal)
+        assert (
+            await session.select(
+                Profile("direct", (("files", Remote("127.0.0.1", file_path.host)),))
+            )
+        ).state == "Selected"
+
+        async def prepare(request):
+            prepared = await session.prepare(request)
+            assert isinstance(prepared, PreparedOperation), prepared
+            return prepared
+
+        async def complete(request):
+            prepared = await prepare(request)
+            return await session.start(
+                prepared.request_id,
+                Confirmation(prepared.request_id, prepared.session_id, prepared.scope),
+            )
+
+        async def partial(request, pattern):
+            prepared = await prepare(request)
+            task = asyncio.create_task(
+                session.start(
+                    prepared.request_id,
+                    Confirmation(
+                        prepared.request_id, prepared.session_id, prepared.scope
+                    ),
+                )
+            )
+            try:
+                deadline = asyncio.get_running_loop().time() + 8
+                while asyncio.get_running_loop().time() < deadline:
+                    matches = [
+                        p
+                        for p in work.glob(pattern)
+                        if 0 < p.stat().st_size < request.transfer.expected_size
+                    ]
+                    if matches:
+                        break
+                    if task.done():
+                        raise AssertionError(await task)
+                    await asyncio.sleep(0.02)
+                else:
+                    raise AssertionError("Native partial not observed")
+                await session.cancel(prepared.request_id)
+                result = await asyncio.wait_for(task, 15)
+                assert (
+                    result.commit == "not_committed"
+                    and result.error_code is ErrorCode.CANCELED
+                ), result
+                assert (
+                    result.cleanup is Cleanup.PENDING and len(journal.records) == 1
+                ), result
+                assert (
+                    session._resume.partial is not None
+                    and session._resume.partial.unit_id == result.unit_id
+                )
+                return result, matches[0]
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        try:
+            req = ManagedFileRequest(file_path, "files", "upload", base)
+            # Observe actual native transfer and full readback timing, not a fake rate counter.
+            from network_bridge import files
+
+            real_batch = files._batch
+            timings = []
+
+            async def timed_batch(path, spec, command, *args, **kwargs):
+                start = time.monotonic()
+                result = await real_batch(path, spec, command, *args, **kwargs)
+                timings.append((command.split()[0], time.monotonic() - start))
+                return result
+
+            with patch.object(files, "_batch", timed_batch):
+                measured = await complete(
+                    replace(
+                        req,
+                        transfer=replace(
+                            base,
+                            target_path=str(work / "rate-measure"),
+                            resume=False,
+                            expected_size=base.expected_size,
+                            rate_kbit=256,
+                        ),
+                    )
+                )
+            assert (
+                measured.commit == "committed" and measured.verification == "verified"
+            ), measured
+            assert not journal.records
+            for verb in ("put", "get"):
+                elapsed = next(seconds for name, seconds in timings if name == verb)
+                print(
+                    f"NATIVE {verb.upper()} 256 KiB at 256 kbit/s: {elapsed:.2f}s",
+                    flush=True,
+                )
+                # OpenSSH permits a bounded burst; require materially throttled transfer.
+                assert elapsed >= 3.0, (verb, elapsed)
+            canceled, stage = await partial(req, ".nb-*/payload")
+            assert not target.exists()
+            unrelated = replace(
+                req, transfer=replace(base, target_path=str(work / "different"))
+            )
+            assert (await session.prepare(unrelated)).error_code is ErrorCode.BUSY
+            result = await complete(req)
+            assert (
+                result.unit_id == canceled.unit_id
+                and result.commit == "committed"
+                and result.verification == "verified"
+            ), result
+            assert (
+                result.cleanup is Cleanup.CONFIRMED
+                and target.read_bytes() == source.read_bytes()
+            )
+            assert (
+                not stage.exists()
+                and not journal.records
+                and not session.snapshot().pending
+            )
+            print(
+                "SESSION UPLOAD RESUME: prefix verified, actual reput, full digest and cleanup: PASS",
+                flush=True,
+            )
+
+            out = work / "resume-download"
+            remote_large = work / "resume-download-source"
+            remote_large.write_bytes(bytes(range(256)) * 16384)
+            down = replace(
+                base,
+                local_path=out,
+                target_path=str(remote_large),
+                expected_size=remote_large.stat().st_size,
+                rate_kbit=8192,
+            )
+            req = ManagedFileRequest(file_path, "files", "download", down)
+            canceled, stage = await partial(req, ".nb-download-*/stage")
+            assert not out.exists()
+            result = await complete(req)
+            assert (
+                result.unit_id == canceled.unit_id
+                and result.commit == "committed"
+                and result.verification == "verified"
+            ), result
+            assert (
+                result.cleanup is Cleanup.CONFIRMED
+                and out.read_bytes() == remote_large.read_bytes()
+            )
+            assert (
+                not stage.exists()
+                and not journal.records
+                and not session.snapshot().pending
+            )
+            print(
+                "SESSION DOWNLOAD RESUME: actual reget and double observation: PASS",
+                flush=True,
+            )
+
+            bad = work / "resume-bad"
+            req = ManagedFileRequest(
+                file_path, "files", "upload", replace(base, target_path=str(bad))
+            )
+            _, stage = await partial(req, ".nb-*/payload")
+            with stage.open("r+b") as stream:
+                stream.write(b"bad-prefix")
+            result = await complete(req)
+            assert (
+                result.error_code is ErrorCode.VERIFY_FAILED
+                and result.commit == "not_committed"
+            ), result
+            assert result.cleanup is Cleanup.CONFIRMED and not bad.exists()
+            assert (
+                not stage.exists()
+                and not journal.records
+                and not session.snapshot().pending
+            )
+            print(
+                "CORRUPTED PREFIX: reput refused, old owned partial removed, final absent: PASS",
+                flush=True,
+            )
+
+            abandoned = work / "resume-abandoned"
+            req = ManagedFileRequest(
+                file_path, "files", "upload", replace(base, target_path=str(abandoned))
+            )
+            _, stage = await partial(req, ".nb-*/payload")
+            assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
+            assert not stage.exists() and not abandoned.exists() and not journal.records
+            print(
+                "SESSION DISCONNECT: owned partial discarded, no final mutation: PASS",
+                flush=True,
+            )
+        finally:
+            assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
+
+
+async def denied_hardlink(work, path, file_path, known):
+    source = work / "source"
+    spec = TransferSpec(
+        source,
+        str(work / "remote"),
+        4096,
+        source.stat().st_size,
+        10_000_000,
+        True,
+        hardlink_confirmed=True,
+        same_object_confirmed=True,
+    )
     # A real SFTP-only server with hardlink requests disabled, not a mocked capability.
     deny_path = write_config(
         work / "deny.conf", "nb-deny", replace(path.host, port=2224), "127.0.0.1", known
@@ -479,6 +714,28 @@ async def proxy_shell(path):
         return 0
     finally:
         assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
+
+
+async def key_master_handoff(work, path):
+    """Native key-authenticated Master keeps running after the TTY handoff."""
+    terminal = Terminal()
+    handle = await acquire_management(
+        replace(path, control=work / "handoffctl"), terminal
+    )
+    try:
+        assert os.tcgetpgrp(0) == os.getpgrp()
+        assert handle.child.process.returncode is None
+        assert handle.path.host_key.startswith("SHA256:")
+        result = await run_checked(
+            handle.path,
+            ("/bin/echo", "MASTER-HANDOFF-OK"),
+            asyncio.get_running_loop().time() + 4,
+        )
+        assert result.stdout.strip() == b"MASTER-HANDOFF-OK"
+        print(result.stdout.decode().strip(), flush=True)
+    finally:
+        assert (await release_management(handle)).cleanup is Cleanup.CONFIRMED
+    return 0
 
 
 def tty_test(operation, prompt, command, expected):
@@ -556,5 +813,11 @@ if __name__ == "__main__":
         b"#",
         b'test "$http_proxy" = http://127.0.0.1:19004 && test "$HTTPS_PROXY" = "$http_proxy" && printf "PROXY-%s\\n" OK; exit\n',
         b"PROXY-OK",
+    )
+    tty_test(
+        lambda: key_master_handoff(work, path),
+        b"not-a-prompt",
+        b"",
+        b"MASTER-HANDOFF-OK",
     )
     print("Native SSH and SFTP PTY, local child environment: PASS", flush=True)

@@ -4,7 +4,10 @@ import asyncio
 import os
 import re
 import shlex
+import signal
 import stat
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -12,6 +15,7 @@ from pathlib import Path
 from network_bridge.model import Cleanup, ErrorCode, Host, OperationError, OpResult
 from network_bridge.process import Child, CommandResult, run, spawn, terminate
 from network_bridge.recovery import atomic_private_write, private_directory
+from network_bridge.terminal import Terminal
 
 SSH = "/usr/bin/ssh"
 SFTP = "/usr/bin/sftp"
@@ -146,7 +150,7 @@ def build_argv(
         raise OperationError(ErrorCode.PATH_UNSAFE, "SSH config unavailable") from exc
     if mode not in {"command", "shell", "sftp", "forward", "master"}:
         raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid SSH mode")
-    if trust and (batch or mode != "shell" or path.control is not None):
+    if trust and (batch or mode not in {"shell", "sftp"} or path.control is not None):
         raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid trust interaction")
     argv = [SFTP if mode == "sftp" else SSH, "-F", _safe_path(path.config)]
     argv += ["-o", "BatchMode=yes" if batch else "BatchMode=no"]
@@ -174,8 +178,18 @@ class ManagementHandle:
     child: Child
 
 
-async def acquire_management(path: SshPath) -> ManagementHandle:
-    """Start a private foreground master using previously available authentication."""
+async def acquire_management(
+    path: SshPath, terminal: Terminal | None = None
+) -> ManagementHandle:
+    """Start a private native Master; use TTY only on explicit interactive request."""
+    context = terminal.authentication() if terminal is not None else nullcontext(None)
+    with context as foreground:
+        return await _acquire_management(path, foreground)
+
+
+async def _acquire_management(
+    path: SshPath, foreground: Callable[[int], None] | None
+) -> ManagementHandle:
     if path.control is None:
         raise OperationError(ErrorCode.INVALID_SCOPE, "Missing ControlPath")
     private_directory(path.control.parent)
@@ -186,14 +200,33 @@ async def acquire_management(path: SshPath) -> ManagementHandle:
     ):
         raise OperationError(ErrorCode.NETWORK_CONFLICT, "Unavailable ControlPath")
     child = await spawn(
-        build_argv(path, "master")
+        build_argv(path, "master", batch=foreground is None)
         + ("-v", "-M", "-N", "-T", "-S", str(path.control), path.alias),
         parent_death=True,
+        foreground=foreground,
     )
     loop = asyncio.get_running_loop()
     try:
-        end = loop.time() + 10
+        end = loop.time() + (120 if foreground is not None else 10)
         while loop.time() < end and child.process.returncode is None:
+            if foreground is not None:
+                try:
+                    state = (
+                        Path(f"/proc/{child.process.pid}/stat")
+                        .read_text()
+                        .rsplit(")", 1)[1]
+                        .split()[0]
+                    )
+                except FileNotFoundError:
+                    break
+                if state in {"T", "t"}:
+                    try:
+                        os.killpg(child.process.pid, signal.SIGCONT)
+                    except ProcessLookupError:
+                        pass
+                    raise OperationError(
+                        ErrorCode.CANCELED, "Native authentication suspended"
+                    )
             if path.control.is_socket():
                 result = await run(
                     (
@@ -229,7 +262,9 @@ async def acquire_management(path: SshPath) -> ManagementHandle:
             await asyncio.sleep(0.05)
         raise OperationError(ErrorCode.AUTH_FAILED, "SSH management not established")
     except BaseException:
-        await terminate(child, loop.time() + 7)
+        result = await terminate(child, loop.time() + 7)
+        if result.cleanup is not Cleanup.CONFIRMED:
+            raise OperationError(ErrorCode.CLEANUP_PENDING, result.message) from None
         raise
 
 
