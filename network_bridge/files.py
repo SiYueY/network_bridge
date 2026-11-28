@@ -147,6 +147,7 @@ async def _batch(
             build_argv(path, "sftp")
             + ("-b", "-", "-l", str(spec.rate_kbit), path.alias),
             deadline,
+            {**os.environ, "LC_ALL": "C"},
             input_data=(command + "\n").encode(),
         )
     )
@@ -312,7 +313,12 @@ async def upload(
                 if (
                     not result.timeout
                     and not result.truncated
-                    and refusal in result.stderr
+                    and result.returncode == 1
+                    and (
+                        refusal in result.stderr
+                        or result.stderr.strip()
+                        == b"Server does not support hardlink@openssh.com extension"
+                    )
                 ):
                     commit = "not_committed"
                     record()

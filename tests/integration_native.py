@@ -23,9 +23,11 @@ from network_bridge.model import (
 from network_bridge.process import CommandResult
 from network_bridge.session import (
     Confirmation,
+    InternetRequest,
     ManagedFileRequest,
     MappingSpec,
     PreparedOperation,
+    RemoteShellRequest,
     Session,
 )
 from network_bridge.shell import open_local, open_remote
@@ -419,6 +421,65 @@ async def main(work, path, file_path, known):
         assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
     print("Session managed task and durable stage cleanup: PASS", flush=True)
 
+    # A real SFTP-only server with hardlink requests disabled, not a mocked capability.
+    deny_path = write_config(
+        work / "deny.conf", "nb-deny", replace(path.host, port=2224), "127.0.0.1", known
+    )
+    denied = await acquire_management(replace(deny_path, control=work / "denyctl"))
+    try:
+        final = work / "no-extension"
+
+        result = await upload(denied.path, replace(spec, target_path=str(final)))
+        assert (
+            result.commit == "not_committed"
+            and result.error_code is ErrorCode.COMMIT_UNSUPPORTED
+        ), result
+        assert not final.exists() and result.cleanup is Cleanup.CONFIRMED, result
+        print(
+            "Native server disallows hardlink: no commit and verified cleanup: PASS",
+            flush=True,
+        )
+    finally:
+        assert (await release_management(denied)).cleanup is Cleanup.CONFIRMED
+
+
+async def proxy_shell(path):
+    session = Session()
+    assert (
+        await session.select(
+            Profile("direct", (("robot", Remote("127.0.0.1", path.host)),))
+        )
+    ).state == "Selected"
+    uid = await start(
+        session,
+        InternetRequest(
+            path,
+            InternetSpec(
+                "direct",
+                19003,
+                19004,
+                reverse_policy_confirmed=True,
+                scope_confirmed=True,
+            ),
+            "robot",
+        ),
+    )
+    try:
+        spec = RemoteShellRequest(path, "robot", uid)
+        prepared = await session.prepare(spec)
+        assert isinstance(prepared, PreparedOperation), prepared
+        result = await session.start(
+            prepared.request_id,
+            Confirmation(prepared.request_id, prepared.session_id, prepared.scope),
+        )
+        assert result.state == "Exited", result
+        assert session.snapshot().units[0].unit_id == uid
+        assert (await session.stop(uid)).cleanup is Cleanup.CONFIRMED
+        assert (await session.prepare(spec)).error_code is ErrorCode.INVALID_SCOPE
+        return 0
+    finally:
+        assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
+
 
 def tty_test(operation, prompt, command, expected):
     pid, fd = pty.fork()
@@ -489,5 +550,11 @@ if __name__ == "__main__":
         b"NB-PROMPT>",
         b"printf 'ENV-%s\\n' \"$NB_TEST\"; exit\n",
         b"ENV-child-only",
+    )
+    tty_test(
+        lambda: proxy_shell(path),
+        b"#",
+        b'test "$http_proxy" = http://127.0.0.1:19004 && test "$HTTPS_PROXY" = "$http_proxy" && printf "PROXY-%s\\n" OK; exit\n',
+        b"PROXY-OK",
     )
     print("Native SSH and SFTP PTY, local child environment: PASS", flush=True)

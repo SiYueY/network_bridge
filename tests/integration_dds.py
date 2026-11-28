@@ -302,7 +302,169 @@ async def configuration_cases() -> None:
                     )
 
 
-if __name__ == "__main__":
-    asyncio.run(
-        configuration_cases() if sys.argv[1:] == ["--configuration"] else main()
+async def restart_cases() -> None:
+    """Actual Remote restart, simultaneous sources and confirmed reconfigure."""
+    import json
+
+    from network_bridge.dds.access import start_local_config
+    from network_bridge.dds.configuration import generate_configs
+    from network_bridge.model import Cleanup, ErrorCode, OperationError, Profile
+    from network_bridge.recovery import InstanceLock, RiskJournal
+    from network_bridge.session import Confirmation, DdsSpec, PreparedOperation, Session
+
+    policy = DdsIntent(
+        90,
+        "127.0.0.1",
+        filtering="allowlist",
+        allowlist=(
+            TopicRule("rt/nb_lab/low_state", "h10_w::msg::dds_::LowState_"),
+            TopicRule("rt/nb_lab/low_cmd", "h10_w::msg::dds_::LowCmd_"),
+        ),
     )
+    artifact = Path("/router/ddsrouter-2.3.0-humble-amd64.AppImage")
+    env = {**os.environ, "LD_LIBRARY_PATH": "/exact/lib"}
+    loop = asyncio.get_running_loop()
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        with InstanceLock(work / "state"):
+            journal = RiskJournal(work / "state")
+            session = Session(journal)
+            assert (
+                await session.select(Profile("direct", (), dds=policy))
+            ).state == "Selected"
+
+            async def activate(current, preview=False):
+                spec = DdsSpec(current, artifact, work, preview, True, True)
+                prepared = await session.prepare(spec)
+                assert isinstance(prepared, PreparedOperation), prepared
+                result = await session.start(
+                    prepared.request_id,
+                    Confirmation(
+                        prepared.request_id, prepared.session_id, prepared.scope
+                    ),
+                )
+                assert result.state == "Ready", result
+                return result
+
+            async def endpoint(role, domain, seconds):
+                return await run(
+                    (
+                        "/probe/native",
+                        role,
+                        str(domain),
+                        "127.0.0.1",
+                        "100",
+                        str(seconds),
+                    ),
+                    loop.time() + seconds + 4,
+                    env,
+                )
+
+            def writer_ids(handle):
+                return {
+                    e.guid
+                    for e in handle.directory.endpoints.values()
+                    if e.participant == "lan"
+                    and e.kind == "writer"
+                    and e.name == "rt/nb_lab/low_state"
+                }
+
+            async def wait_writers(handle, count):
+                deadline = loop.time() + 5
+                while loop.time() < deadline:
+                    ids = writer_ids(handle)
+                    if len(ids) == count:
+                        return ids
+                    await asyncio.sleep(0.05)
+                raise AssertionError(
+                    f"Expected {count} LAN writers: {writer_ids(handle)}"
+                )
+
+            try:
+                active = await activate(policy)
+                handle = session._units[active.unit_id].handle
+                pid = handle.child.process.pid
+                directory_generation = handle.directory.generation
+                environment = session.local_environment(active.unit_id, "humble")
+                local = asyncio.create_task(endpoint("B", 42, 8))
+                first = asyncio.create_task(endpoint("A", 90, 2))
+                first_ids = await wait_writers(handle, 1)
+                a = await first
+                assert a.returncode == 0, a.stdout
+                await wait_writers(handle, 0)
+                second = asyncio.create_task(endpoint("A", 90, 2))
+                second_ids = await wait_writers(handle, 1)
+                a = await second
+                assert a.returncode == 0, a.stdout
+                assert first_ids.isdisjoint(second_ids)
+                b = await local
+                # Sequence numbers intentionally restart at 1; duplicates in this fixture
+                # are not a Router duplication measure across publisher incarnations.
+                assert b"bad=0" in b.stdout, b.stdout
+                assert handle.child.process.pid == pid
+                assert handle.directory.generation == directory_generation
+                assert session.snapshot().units[0].unit_id == active.unit_id
+                print(
+                    "REMOTE RESTART: distinct writer GUID, unchanged Router generation",
+                    flush=True,
+                )
+
+                # Two source processes use identical topic/type. The directory preserves
+                # both endpoint identities rather than assigning a source-IP guarantee.
+                a1 = asyncio.create_task(endpoint("A", 90, 2))
+                a2 = asyncio.create_task(endpoint("A", 90, 2))
+                ids = await wait_writers(handle, 2)
+                assert len(ids) == 2 and not handle.directory.incomplete
+                await asyncio.gather(a1, a2)
+                print(
+                    "DUAL SOURCE: two actual writer GUIDs, same LAN topic/type",
+                    flush=True,
+                )
+
+                preview = await activate(policy, preview=True)
+                assert preview.unit_id != active.unit_id
+                assert not environment.exists()
+                assert handle.child.process.returncode is not None
+                assert len(journal.records) == 1
+                try:
+                    session.local_environment(active.unit_id, "humble")
+                except OperationError as exc:
+                    assert exc.code is ErrorCode.INVALID_SCOPE
+                else:
+                    raise AssertionError("Old environment still available")
+                assert (
+                    await session.stop(preview.unit_id)
+                ).cleanup is Cleanup.CONFIRMED
+                print(
+                    "RECONFIGURE: old Router/environment revoked before Preview",
+                    flush=True,
+                )
+
+                # Deliberately invalid generated version, actual native parser rejects.
+                config = json.loads(generate_configs("direct", policy).local)
+                config["version"] = "invalid-version"
+                try:
+                    await start_local_config(
+                        json.dumps(config),
+                        artifact,
+                        work,
+                        False,
+                        journal=journal,
+                        unit_id="failed",
+                    )
+                except OperationError as exc:
+                    assert exc.code is ErrorCode.START_FAILED, exc
+                else:
+                    raise AssertionError("Invalid native Router config accepted")
+                assert not journal.records and not list(work.glob("dds-*"))
+                print(
+                    "NATIVE START FAILURE: no owned stage or risk records remain",
+                    flush=True,
+                )
+            finally:
+                assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
+
+
+if __name__ == "__main__":
+    cases = {"--configuration": configuration_cases, "--restart": restart_cases}
+    asyncio.run(cases[sys.argv[1]]() if len(sys.argv) == 2 else main())
