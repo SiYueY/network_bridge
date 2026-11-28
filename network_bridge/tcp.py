@@ -8,9 +8,18 @@ from ipaddress import IPv4Address
 from pathlib import Path
 
 from network_bridge.model import Cleanup, ErrorCode, OperationError, OpResult
-from network_bridge.process import Child, run, spawn, terminate
+from network_bridge.process import Child, run, spawn
 from network_bridge.recovery import private_directory
-from network_bridge.ssh import SSH, SshPath, build_argv, run_checked
+from network_bridge.ssh import (
+    SSH,
+    ManagementHandle,
+    SshPath,
+    acquire_management,
+    build_argv,
+    release_management,
+    run_checked,
+)
+from network_bridge.terminal import Terminal
 
 
 @dataclass(frozen=True)
@@ -30,17 +39,40 @@ class Forward:
     work: Path
     spec: ForwardSpec
     cleaned: bool = False
+    native_control: bool = False
+    listener_requested: bool = True
+    listener_released: bool = False
 
     async def stop(self) -> OpResult:
         """Close the entire transport, not just its listener."""
         if self.cleaned:
             return OpResult("Stopped")
-        result = await terminate(self.child, asyncio.get_running_loop().time() + 7)
+        if (
+            self.native_control
+            and self.spec.direction == "reverse"
+            and self.listener_requested
+            and not self.listener_released
+            and self.child.process.returncode is None
+        ):
+            # Check the remote listener over the authenticated owned channel
+            # before closing the complete transport and its active channels.
+            try:
+                await _forward_control(self.master, self.spec, "cancel")
+                self.listener_released = not await _listening(self.master, self.spec)
+            except (OSError, OperationError):
+                pass
+        result = await release_management(ManagementHandle(self.master, self.child))
         if result.cleanup is not Cleanup.CONFIRMED:
             return result
         try:
-            if await _listening(self.path, self.spec) or self.master.control.exists():
-                return _pending("Listener or control socket still present")
+            if self.listener_requested:
+                if self.native_control and self.spec.direction == "reverse":
+                    if not self.listener_released:
+                        return _pending("Remote listener removal not verified")
+                elif await _listening(self.path, self.spec):
+                    return _pending("Listener still present")
+            if self.master.control.exists() or self.master.control.is_symlink():
+                return _pending("Control socket still present")
             self.work.rmdir()
         except (OSError, OperationError):
             return _pending("Listener or private directory removal not verified")
@@ -95,7 +127,88 @@ async def _listening(path: SshPath, spec: ForwardSpec, pid: int | None = None) -
     return _loopback_listener(result.stdout, spec.listen_port, pid)
 
 
-async def start_forward(path: SshPath, spec: ForwardSpec) -> Forward:
+async def _forward_control(master: SshPath, spec: ForwardSpec, action: str):
+    option = "-L" if spec.direction == "local" else "-R"
+    mapping = f"127.0.0.1:{spec.listen_port}:{IPv4Address(spec.destination_host)}:{spec.destination_port}"
+    return await run(
+        (
+            SSH,
+            "-F",
+            str(master.config),
+            "-S",
+            str(master.control),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ProxyCommand=/bin/false",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-O",
+            action,
+            option,
+            mapping,
+            master.alias,
+        ),
+        asyncio.get_running_loop().time() + 5,
+    )
+
+
+async def _interactive_forward(
+    path: SshPath, spec: ForwardSpec, terminal: Terminal
+) -> Forward:
+    """Authenticate the dedicated transport first, then request its native forwarding."""
+    private_directory(path.config.parent)
+    work = Path(tempfile.mkdtemp(prefix="f-", dir=path.config.parent))
+    try:
+        management = await acquire_management(
+            replace(path, control=work / "ctl"), terminal
+        )
+    except OperationError as exc:
+        if exc.code is not ErrorCode.CLEANUP_PENDING:
+            work.rmdir()
+        raise
+    except BaseException:
+        work.rmdir()
+        raise
+    handle = Forward(
+        management.child,
+        path,
+        management.path,
+        work,
+        spec,
+        native_control=True,
+        listener_requested=False,
+    )
+    try:
+        if await _listening(handle.master, spec):
+            raise OperationError(
+                ErrorCode.PORT_IN_USE, "Forward listener already exists"
+            )
+        handle.listener_requested = True
+        reply = await _forward_control(handle.master, spec, "forward")
+        if reply.returncode or reply.timeout or reply.truncated:
+            raise OperationError(
+                ErrorCode.START_FAILED, "Native forward request failed"
+            )
+        if not await _listening(
+            handle.master,
+            spec,
+            handle.child.process.pid if spec.direction == "local" else None,
+        ):
+            raise OperationError(
+                ErrorCode.START_FAILED, "Forward listener not verified"
+            )
+        return handle
+    except BaseException:
+        result = await handle.stop()
+        if result.cleanup is not Cleanup.CONFIRMED:
+            raise OperationError(ErrorCode.CLEANUP_PENDING, result.message) from None
+        raise
+
+
+async def start_forward(
+    path: SshPath, spec: ForwardSpec, terminal: Terminal | None = None
+) -> Forward:
     """Open a dedicated transport for an explicitly authorized forward."""
     if (
         spec.direction not in {"local", "reverse"}
@@ -114,6 +227,8 @@ async def start_forward(path: SshPath, spec: ForwardSpec) -> Forward:
         raise OperationError(
             ErrorCode.POLICY_UNVERIFIED, "Reverse policy is not confirmed"
         )
+    if terminal is not None:
+        return await _interactive_forward(path, spec, terminal)
     if await _listening(path, spec):
         raise OperationError(ErrorCode.PORT_IN_USE, "Forward listener already exists")
     private_directory(path.config.parent)

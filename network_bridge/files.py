@@ -587,6 +587,7 @@ async def download(
         temp = Path(tempfile.mkdtemp(prefix=".nb-download-", dir=target.parent))
     directory_identity = _stage_identity(temp)
     if journal is not None and spec.resume and partial is None:
+        recorded = False
         try:
             journal.begin(
                 unit_id,
@@ -599,6 +600,7 @@ async def download(
                 },
                 path.host_key,
             )
+            recorded = True
             journal.owned(
                 unit_id,
                 "managed_stage",
@@ -613,7 +615,8 @@ async def download(
         except (OperationError, OSError) as exc:
             try:
                 shutil.rmtree(temp)
-                journal.finish(unit_id, "managed_stage")
+                if recorded:
+                    journal.finish(unit_id, "managed_stage")
             except (OperationError, OSError):
                 return _failure(
                     OperationError(ErrorCode.CLEANUP_PENDING, str(exc)),

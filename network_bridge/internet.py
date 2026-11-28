@@ -13,6 +13,7 @@ from network_bridge.model import Cleanup, ErrorCode, OperationError, OpResult
 from network_bridge.process import Child, run, spawn, terminate
 from network_bridge.ssh import SshPath
 from network_bridge.tcp import Forward, ForwardSpec, start_forward
+from network_bridge.terminal import Terminal
 
 
 @dataclass(frozen=True)
@@ -79,7 +80,9 @@ async def _local_listener(port: int, group: int | None = None) -> bool:
     return True
 
 
-async def start_internet(path: SshPath, spec: InternetSpec) -> InternetAccess:
+async def start_internet(
+    path: SshPath, spec: InternetSpec, terminal: Terminal | None = None
+) -> InternetAccess:
     """Start one explicitly authorized HTTP endpoint; never manage external proxies."""
     if (
         not spec.scope_confirmed
@@ -149,6 +152,7 @@ async def start_internet(path: SshPath, spec: InternetSpec) -> InternetAccess:
         reverse = await start_forward(
             path,
             ForwardSpec("reverse", spec.reverse_port, address, spec.local_port, True),
+            terminal,
         )
         return InternetAccess(reverse, proxy)
     except BaseException:

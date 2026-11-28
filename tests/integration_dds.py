@@ -465,6 +465,351 @@ async def restart_cases() -> None:
                 assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
 
 
+async def remote_entry_case():
+    """Separate WAN/LAN Remote must use a real owned Bridge -W path."""
+    from network_bridge.files import TransferSpec
+    from network_bridge.model import Cleanup, ErrorCode, Profile
+    from network_bridge.process import terminate
+    from network_bridge.recovery import InstanceLock, RiskJournal
+    from network_bridge.session import (
+        Confirmation,
+        ManagedFileRequest,
+        MappingSpec,
+        PreparedOperation,
+        Session,
+    )
+    from network_bridge.ssh import external_shell_command, run_checked
+    from network_bridge.tcp import ForwardSpec
+
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        bwan, rip = os.environ["BWAN"], os.environ["REMOTE_IP"]
+        known = work / "known_hosts"
+        pub = Path("/keys/host.pub").read_text()
+        known.write_text(f"[{bwan}]:2222 {pub}[{rip}]:2222 {pub}")
+        known.chmod(0o600)
+        bridge = Host(bwan, "root", 2222, "/keys/key")
+        remote = Host(rip, "root", 2222, "/keys/key")
+        entry = write_config(work / "entry.conf", "nb-bridge", bridge, bwan, known)
+        path = write_config(work / "remote.conf", "nb-remote", remote, rip, known)
+        with InstanceLock(work / "state"):
+            journal = RiskJournal(work / "state")
+            session = Session(journal)
+            assert (
+                await session.select(
+                    Profile("bridged", (("robot", Remote(rip, remote)),), bridge=bridge)
+                )
+            ).state == "Selected"
+            spec = MappingSpec(
+                path, ForwardSpec("local", 19443, "127.0.0.1", 9443), "robot"
+            )
+            assert (await session.prepare(spec)).error_code is ErrorCode.INVALID_SCOPE
+            spec = replace(spec, entry=entry)
+
+            async def activate(item):
+                prepared = await session.prepare(item)
+                assert isinstance(prepared, PreparedOperation), prepared
+                result = await session.start(
+                    prepared.request_id,
+                    Confirmation(
+                        prepared.request_id, prepared.session_id, prepared.scope
+                    ),
+                )
+                assert result.state == "Ready", result
+                return result.unit_id
+
+            async def check(port):
+                ctx = ssl.create_default_context(cafile="/keys/tls.crt")
+                reader, writer = await asyncio.open_connection(
+                    "127.0.0.1", port, ssl=ctx, server_hostname="nb-fixture"
+                )
+                try:
+                    writer.write(b"GET / HTTP/1.0\r\nHost: nb-fixture\r\n\r\n")
+                    await writer.drain()
+                    data = await asyncio.wait_for(reader.read(4096), 4)
+                    assert b"HTTP/1.0 200" in data, data
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            try:
+                prepared = await session.prepare(spec)
+                assert isinstance(prepared, PreparedOperation), prepared
+                owner = session._request.management
+                observed = await run_checked(
+                    session._request.actual_path,
+                    ("/bin/echo", "remote-entry"),
+                    asyncio.get_running_loop().time() + 4,
+                )
+                assert observed.stdout.strip() == b"remote-entry"
+                assert (
+                    await session.cancel(prepared.request_id)
+                ).cleanup is Cleanup.CONFIRMED
+                assert (
+                    owner.child.process.returncode is not None
+                    and not owner.path.control.exists()
+                )
+                a = await activate(spec)
+                b = await activate(
+                    replace(spec, forward=replace(spec.forward, listen_port=19444))
+                )
+                assert session._units[a].management is not session._units[b].management
+                await check(19443)
+                await check(19444)
+                lost = session._units[a].management
+                assert (
+                    await terminate(lost.child, asyncio.get_running_loop().time() + 7)
+                ).cleanup is Cleanup.CONFIRMED
+                deadline = asyncio.get_running_loop().time() + 7
+                while (
+                    any(u.unit_id == a for u in session.snapshot().units)
+                    and asyncio.get_running_loop().time() < deadline
+                ):
+                    await asyncio.sleep(0.1)
+                assert not any(u.unit_id == a for u in session.snapshot().units), (
+                    session.snapshot()
+                )
+                await check(19444)
+                stopped = await session.stop(b)
+                if stopped.cleanup is not Cleanup.CONFIRMED:
+                    print("STOP DIAGNOSTIC", stopped, flush=True)
+                    print(
+                        "PROCESS FACTS",
+                        (
+                            await run(
+                                ("/bin/ps", "-eo", "pid,ppid,pgid,stat,comm"),
+                                asyncio.get_running_loop().time() + 3,
+                            )
+                        ).stdout.decode(),
+                        flush=True,
+                    )
+                assert stopped.cleanup is Cleanup.CONFIRMED, stopped
+                assert not list(work.glob("m-*"))
+                source = work / "source"
+                source.write_bytes(b"remote via Bridge")
+                dest = "/tmp/nb-remote-entry-file"
+                transfer = TransferSpec(
+                    source,
+                    dest,
+                    4096,
+                    source.stat().st_size,
+                    100000,
+                    True,
+                    hardlink_confirmed=True,
+                    same_object_confirmed=True,
+                )
+                request = ManagedFileRequest(
+                    path, "robot", "upload", transfer, entry=entry
+                )
+                prepared = await session.prepare(request)
+                assert isinstance(prepared, PreparedOperation), prepared
+                result = await session.start(
+                    prepared.request_id,
+                    Confirmation(
+                        prepared.request_id, prepared.session_id, prepared.scope
+                    ),
+                )
+                assert (
+                    result.commit == "committed" and result.verification == "verified"
+                ), result
+                if result.cleanup is not Cleanup.CONFIRMED:
+                    print(
+                        "FILE STOP DIAGNOSTIC", result, session.snapshot(), flush=True
+                    )
+                    print(
+                        "PROCESS FACTS",
+                        (
+                            await run(
+                                ("/bin/ps", "-eo", "pid,ppid,pgid,stat,comm"),
+                                asyncio.get_running_loop().time() + 3,
+                            )
+                        ).stdout.decode(),
+                        flush=True,
+                    )
+                assert result.cleanup is Cleanup.CONFIRMED and not journal.records
+                assert not list(work.glob("m-*"))
+                command = shlex.split(external_shell_command(path, entry))
+                assert f"root@{bwan}:2222" in command and f"root@{rip}" in command
+                assert "-S" not in command and str(path.config) not in command
+                print(
+                    "REAL REMOTE ENTRY: owned -W, independent dependency exit, TLS, managed SFTP, no fallback: PASS",
+                    flush=True,
+                )
+            finally:
+                assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
+
+
+async def bridge_auth_case():
+    """Authenticate once in native TTY; confirm, cancel and expire that exact lease."""
+    from network_bridge.model import Cleanup, ErrorCode, Profile
+    from network_bridge.recovery import InstanceLock, RiskJournal
+    from network_bridge.session import Confirmation, DdsSpec, PreparedOperation, Session
+
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        bwan, blan = os.environ["BWAN"], os.environ["BLAN"]
+        lwan = (await route_to(bwan)).source
+        known = work / "known_hosts"
+        known.write_text(f"[{bwan}]:2222 " + Path("/keys/host.pub").read_text())
+        known.chmod(0o600)
+        host = Host(bwan, "root", 2222, "/keys/key")
+        path = write_config(work / "ssh.conf", "nb-bridge", host, bwan, known)
+        policy = DdsIntent(90, blan, bridge_wan_ip=bwan, local_wan_ip=lwan)
+        artifact = Path("/router/ddsrouter-2.3.0-humble-amd64.AppImage")
+        with InstanceLock(work / "state"):
+            journal = RiskJournal(work / "state")
+            session = Session(journal)
+            assert (
+                await session.select(Profile("bridged", (), bridge=host, dds=policy))
+            ).state == "Selected"
+            spec = DdsSpec(
+                policy,
+                artifact,
+                work,
+                True,
+                True,
+                True,
+                path,
+                artifact,
+                interactive_auth=True,
+            )
+            try:
+                prepared = await session.prepare(spec)
+                assert isinstance(prepared, PreparedOperation), prepared
+                lease = session._request.management
+                assert lease.child.process.returncode is None
+                assert os.tcgetpgrp(0) == os.getpgrp()
+                assert not journal.records and not session.snapshot().units
+                assert (
+                    await session.cancel(prepared.request_id)
+                ).cleanup is Cleanup.CONFIRMED
+                assert (
+                    lease.child.process.returncode is not None
+                    and not lease.path.control.exists()
+                )
+                assert not list(work.glob("m-*"))
+                prepared = await session.prepare(spec)
+                assert isinstance(prepared, PreparedOperation), prepared
+                lease = session._request.management
+                session._expire(prepared.request_id)
+                if session._retiring is not None:
+                    await asyncio.shield(session._retiring)
+                assert (
+                    lease.child.process.returncode is not None
+                    and not lease.path.control.exists()
+                )
+                assert (
+                    await session.start(
+                        prepared.request_id,
+                        Confirmation(
+                            prepared.request_id, prepared.session_id, prepared.scope
+                        ),
+                    )
+                ).error_code is ErrorCode.CONFIRMATION_REQUIRED
+                prepared = await session.prepare(spec)
+                assert isinstance(prepared, PreparedOperation), prepared
+                lease = session._request.management
+                result = await session.start(
+                    prepared.request_id,
+                    Confirmation(
+                        prepared.request_id, prepared.session_id, prepared.scope
+                    ),
+                )
+                assert result.state == "Ready", result
+                assert session._units[result.unit_id].management is lease
+                assert (await session.stop(result.unit_id)).cleanup is Cleanup.CONFIRMED
+                assert (
+                    lease.child.process.returncode is not None
+                    and not lease.path.control.exists()
+                )
+                assert not journal.records and not list(work.glob("m-*"))
+                print("BRIDGE-AUTH-HANDOFF-OK", flush=True)
+                return 0
+            finally:
+                assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
+
+
+async def startup_cancel_case():
+    """Cancel after the real owned Router process has appeared, before Ready."""
+    from network_bridge.dds.access import start_local_config, verify_artifact
+    from network_bridge.dds.configuration import generate_configs
+    from network_bridge.model import DdsIntent
+    from network_bridge.recovery import InstanceLock, RiskJournal
+
+    artifact = Path("/router/ddsrouter-2.3.0-humble-amd64.AppImage")
+    assert verify_artifact(artifact, "x86_64")
+    assert verify_artifact(
+        artifact.with_name("ddsrouter-2.3.0-humble-arm64.AppImage"), "aarch64"
+    )
+    version = await run(
+        (str(artifact), "--version"),
+        asyncio.get_running_loop().time() + 10,
+        {**os.environ, "APPIMAGE_EXTRACT_AND_RUN": "1"},
+    )
+    assert version.returncode == 0 and b"2.3.0" in version.stdout + version.stderr, (
+        version
+    )
+    print(
+        "FIXED ARTIFACT: both hashes verified, amd64 native version 2.3.0", flush=True
+    )
+    policy = DdsIntent(
+        90,
+        "127.0.0.1",
+        filtering="allowlist",
+        allowlist=(TopicRule("rt/nb_lab/low_state", "h10_w::msg::dds_::LowState_"),),
+    )
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        with InstanceLock(work / "state"):
+            journal = RiskJournal(work / "state")
+            cfg = generate_configs("direct", policy, preview=False).local
+            task = asyncio.create_task(
+                start_local_config(
+                    cfg, artifact, work, False, journal=journal, unit_id="cancel-start"
+                )
+            )
+            pid = None
+            try:
+                deadline = asyncio.get_running_loop().time() + 8
+                while asyncio.get_running_loop().time() < deadline:
+                    for proc in Path("/proc").iterdir():
+                        if not proc.name.isdecimal():
+                            continue
+                        try:
+                            argv = (proc / "cmdline").read_bytes().split(b"\0")
+                            if str(artifact).encode() in argv and any(
+                                str(work).encode() in a and a.endswith(b"router.yaml")
+                                for a in argv
+                            ):
+                                pid = int(proc.name)
+                                break
+                        except OSError:
+                            pass
+                    if pid is not None or task.done():
+                        break
+                    await asyncio.sleep(0.01)
+                assert pid is not None and not task.done(), (
+                    "No native startup window observed"
+                )
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                else:
+                    raise AssertionError("Canceled startup returned Ready")
+                assert not Path(f"/proc/{pid}").exists()
+                assert not journal.records and not list(work.glob("dds-*"))
+                print(
+                    "NATIVE START CANCELED: real child exited, stage and risk records removed",
+                    flush=True,
+                )
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+
 async def local_shell_case():
     """Native TTY gets only the selected live DDS environment."""
     from network_bridge.model import Cleanup, ErrorCode, Profile
@@ -680,8 +1025,18 @@ if __name__ == "__main__":
         "--restart": restart_cases,
         "--path-loss": path_loss_case,
         "--qos-loss": qos_loss_case,
+        "--startup-cancel": startup_cancel_case,
+        "--remote-entry": remote_entry_case,
     }
-    if sys.argv[1:] == ["--local-shell"]:
+    if sys.argv[1:] == ["--bridge-auth"]:
+        from integration_native import tty_test
+
+        tty_test(bridge_auth_case, b"not-a-prompt", b"", b"BRIDGE-AUTH-HANDOFF-OK")
+        print(
+            "BRIDGE AUTH: actual TTY lease cancel, expiry, confirmation reuse and final release: PASS",
+            flush=True,
+        )
+    elif sys.argv[1:] == ["--local-shell"]:
         from integration_native import tty_test
 
         tty_test(

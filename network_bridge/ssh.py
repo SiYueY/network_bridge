@@ -172,6 +172,78 @@ def build_argv(
     return tuple(argv)
 
 
+def external_shell_command(path: SshPath, bridge: SshPath | None = None) -> str:
+    """Copyable independent SSH command, never the app's private mux connection.
+
+    ProxyJump independently authenticates the numeric Bridge with the user's
+    known_hosts; it does not inherit this application's Bridge trust/session.
+    """
+    host = path.host
+    if host is None or path.address is None or path.known_hosts is None:
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Missing external SSH target")
+    if (
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", host.host)
+        or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", host.user)
+        or type(host.port) is not int
+        or not 1 <= host.port <= 65535
+    ):
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid external SSH endpoint")
+    # Check the existing trusted private config, but never export it.
+    build_argv(path, "shell", batch=False)
+    address = str(IPv4Address(path.address))
+    entry = str(IPv4Address(path.entry_address or address))
+    trust_name = host.host if host.port == 22 else f"[{host.host}]:{host.port}"
+    argv = [
+        SSH,
+        "-F",
+        "/dev/null",
+        "-t",
+        "-p",
+        str(host.port),
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "UpdateHostKeys=no",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ForwardX11=no",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        f"HostKeyAlias={trust_name}",
+        "-o",
+        f"UserKnownHostsFile={_safe_path(path.known_hosts)}",
+    ]
+    if host.identity_file is not None:
+        argv += ["-i", _safe_path(Path(host.identity_file)), "-o", "IdentitiesOnly=yes"]
+    if bridge is not None:
+        if (
+            bridge.host is None
+            or bridge.address is None
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", bridge.host.user)
+            or type(bridge.host.port) is not int
+            or not 1 <= bridge.host.port <= 65535
+            or bridge.entry_address != bridge.address
+        ):
+            raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid external Bridge")
+        build_argv(bridge, "shell", batch=False)
+        bridge_ip = str(IPv4Address(bridge.address))
+        if entry not in {address, bridge_ip}:
+            raise OperationError(
+                ErrorCode.IDENTITY_MISMATCH, "External Bridge path mismatch"
+            )
+        argv += ["-J", f"{bridge.host.user}@{bridge_ip}:{bridge.host.port}"]
+    elif entry != address:
+        raise OperationError(ErrorCode.INVALID_SCOPE, "External Bridge required")
+    argv += [f"{host.user}@{address}"]
+    return shlex.join(argv)
+
+
 @dataclass
 class ManagementHandle:
     path: SshPath
@@ -270,7 +342,40 @@ async def _acquire_management(
 
 async def release_management(handle: ManagementHandle) -> OpResult:
     """Terminate the actual owned master and verify the control socket is gone."""
-    result = await terminate(handle.child, asyncio.get_running_loop().time() + 7)
+    loop = asyncio.get_running_loop()
+    # Let OpenSSH close its own channels and reap its ProxyCommand before group
+    # termination. Only address a socket verified to belong to this live owner.
+    path, child = handle.path, handle.child
+    if child.process.returncode is None and path.control.is_socket():
+        argv = (
+            SSH,
+            "-F",
+            str(path.config),
+            "-S",
+            str(path.control),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ProxyCommand=/bin/false",
+        )
+        try:
+            checked = await run(argv + ("-O", "check", path.alias), loop.time() + 2)
+            expected = f"Master running (pid={child.process.pid})".encode()
+            if (
+                checked.returncode == 0
+                and not checked.timeout
+                and not checked.truncated
+                and expected in checked.stderr
+                and child.process.returncode is None
+            ):
+                await run(argv + ("-O", "exit", path.alias), loop.time() + 2)
+                try:
+                    await asyncio.wait_for(child.process.wait(), 2)
+                except asyncio.TimeoutError:
+                    pass
+        except (OSError, OperationError):
+            pass
+    result = await terminate(child, loop.time() + 7)
     if handle.path.control.exists() or handle.path.control.is_symlink():
         return OpResult(
             "Unknown",

@@ -4,7 +4,9 @@ import asyncio
 import os
 import pty
 import select
+import shlex
 import signal
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -30,9 +32,10 @@ from network_bridge.session import (
     RemoteShellRequest,
     Session,
 )
-from network_bridge.shell import open_local, open_remote
+from network_bridge.shell import open_local, open_remote, proxy_apt_example
 from network_bridge.ssh import (
     acquire_management,
+    external_shell_command,
     release_management,
     run_checked,
     write_config,
@@ -778,6 +781,113 @@ def tty_test(operation, prompt, command, expected):
             os.waitpid(pid, 0)
 
 
+async def managed_auth_handoff(work, path):
+    from network_bridge.recovery import InstanceLock, RiskJournal
+
+    local = work / "auth-source"
+    local.write_bytes(b"native auth handoff")
+    target = work / "auth-dest"
+    with InstanceLock(work / "auth-state"):
+        journal = RiskJournal(work / "auth-state")
+        session = Session(journal)
+        assert (
+            await session.select(
+                Profile("direct", (("files", Remote("127.0.0.1", path.host)),))
+            )
+        ).state == "Selected"
+        spec = TransferSpec(
+            local,
+            str(target),
+            4096,
+            local.stat().st_size,
+            100000,
+            True,
+            hardlink_confirmed=True,
+            same_object_confirmed=True,
+        )
+        prepared = await session.prepare(
+            ManagedFileRequest(path, "files", "upload", spec, interactive_auth=True)
+        )
+        assert isinstance(prepared, PreparedOperation), prepared
+        result = await session.start(
+            prepared.request_id,
+            Confirmation(prepared.request_id, prepared.session_id, prepared.scope),
+        )
+        assert result.commit == "committed" and result.verification == "verified", (
+            result
+        )
+        assert result.cleanup is Cleanup.CONFIRMED and not journal.records
+        assert target.read_bytes() == local.read_bytes()
+        assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
+        print("SESSION-AUTH-HANDOFF-OK", flush=True)
+        return 0
+
+
+async def mapping_auth_handoff(path):
+    session = Session()
+    host = path.host
+    assert (
+        await session.select(Profile("direct", (("robot", Remote("127.0.0.1", host)),)))
+    ).state == "Selected"
+    server = await asyncio.start_server(echo, "127.0.0.1", 19000)
+
+    async def activate(spec):
+        prepared = await session.prepare(spec)
+        assert isinstance(prepared, PreparedOperation), prepared
+        result = await session.start(
+            prepared.request_id,
+            Confirmation(prepared.request_id, prepared.session_id, prepared.scope),
+        )
+        assert result.state == "Ready", result
+        assert os.tcgetpgrp(0) == os.getpgrp()
+        return result.unit_id
+
+    try:
+        left = await activate(
+            MappingSpec(
+                path,
+                ForwardSpec("local", 19001, "127.0.0.1", 19000),
+                "robot",
+                interactive_auth=True,
+            )
+        )
+        right = await activate(
+            MappingSpec(
+                path,
+                ForwardSpec("reverse", 19002, "127.0.0.1", 19000, True),
+                "robot",
+                interactive_auth=True,
+            )
+        )
+        r1, w1 = await exchange(19001)
+        r2, w2 = await exchange(19002)
+        try:
+            assert (await session.stop(right)).cleanup is Cleanup.CONFIRMED
+            assert await asyncio.wait_for(r2.read(1), 3) == b""
+            w1.write(b"still live")
+            await w1.drain()
+            assert await asyncio.wait_for(r1.readexactly(10), 3) == b"still live"
+            assert (await session.stop(left)).cleanup is Cleanup.CONFIRMED
+            assert await asyncio.wait_for(r1.read(1), 3) == b""
+        finally:
+            for writer in (w1, w2):
+                writer.close()
+                await writer.wait_closed()
+        print("MAPPING-AUTH-HANDOFF-OK", flush=True)
+        return 0
+    finally:
+        server.close()
+        await server.wait_closed()
+        assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
+
+
+async def external_shell_handoff(path):
+    argv = tuple(shlex.split(external_shell_command(path)))
+    assert "ControlPath=none" in argv and str(path.config) not in argv
+    assert "-S" not in argv and "-J" not in argv
+    return await Terminal().run(argv)
+
+
 if __name__ == "__main__":
     work = Path(os.environ["WORK"])
     known = work / "known_hosts"
@@ -786,6 +896,31 @@ if __name__ == "__main__":
     file_path = write_config(
         work / "files.conf", "nb-files", replace(host, port=2223), "127.0.0.1", known
     )
+    if os.environ.get("NB_AUTH_ONLY") == "1":
+        tty_test(
+            lambda: managed_auth_handoff(work, file_path),
+            b"not-a-prompt",
+            b"",
+            b"SESSION-AUTH-HANDOFF-OK",
+        )
+        tty_test(
+            lambda: mapping_auth_handoff(path),
+            b"not-a-prompt",
+            b"",
+            b"MAPPING-AUTH-HANDOFF-OK",
+        )
+        tty_test(
+            lambda: external_shell_handoff(path),
+            b"#",
+            b"printf 'EXT-%s\\n' OK; exit\n",
+            b"EXT-OK",
+        )
+        assert "Acquire::http::Proxy=http://127.0.0.1:19004" in proxy_apt_example(19004)
+        print(
+            "SESSION managed native TTY authentication; independent external SSH; copy-only apt example: PASS",
+            flush=True,
+        )
+        sys.exit(0)
     asyncio.run(main(work, path, file_path, known))
     tty_test(
         lambda: open_remote(Terminal(), path),

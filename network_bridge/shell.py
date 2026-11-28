@@ -9,6 +9,24 @@ from network_bridge.ssh import SshPath, build_argv
 from network_bridge.terminal import Terminal
 
 
+def proxy_apt_example(proxy_port: int) -> str:
+    """Copy-only native apt command; never invoke sudo or modify global settings."""
+    if type(proxy_port) is not int or not 1 <= proxy_port <= 65535:
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid proxy port")
+    uri = f"http://127.0.0.1:{proxy_port}"
+    return shlex.join(
+        (
+            "sudo",
+            "apt-get",
+            "-o",
+            f"Acquire::http::Proxy={uri}",
+            "-o",
+            f"Acquire::https::Proxy={uri}",
+            "update",
+        )
+    )
+
+
 async def open_remote(
     terminal: Terminal,
     path: SshPath,

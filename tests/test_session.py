@@ -187,7 +187,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         facts_ready = asyncio.Event()
         caller_release = asyncio.Event()
 
-        async def facts(_spec):
+        async def facts(_spec, _actual_path=None):
             entered.set()
             await facts_ready.wait()
             return ("fixture",)
@@ -200,7 +200,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(session, "_facts", facts):
             owner = asyncio.create_task(caller())
             try:
-                await entered.wait()
+                await asyncio.wait_for(entered.wait(), 2)
                 disconnect = asyncio.create_task(session.disconnect())
                 await asyncio.sleep(0)
                 facts_ready.set()
