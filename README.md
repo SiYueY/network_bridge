@@ -30,9 +30,23 @@ uv run --locked python -m network_bridge --version
 ```
 
 Read [Coding Standards](docs/coding-standards.md) and [AGENTS.md](AGENTS.md).
-The application is not yet implemented. Develop backend modules first;
-add focused tests when actual code or a specific mechanism needs validation.
-Formal TUI development follows the backend integration gate S6-00.
+Backend implementation is in progress. The configuration, process, SSH, TTY,
+resource ownership, DDS Router, native SSH mapping, HTTP proxy and SFTP modules
+are exercised by focused tests. The normal application entry remains deliberately
+unavailable until the backend gate S6-00 passes; there is no production TUI or
+release artifact yet. Transparent sshuttle mode requires the real ordinary-user
+privilege/reentry qualification before implementation can proceed.
+
+```bash
+python3.10 -m unittest discover -s tests -v
+python3.12 -m unittest discover -s tests -v
+./scripts/check.sh
+```
+
+The opt-in integration scripts in `tests/integration_*.py` are for isolated lab
+containers only, not live robot networks. They use the existing fixed lab
+fixtures described in the development evidence in Notion. Do not run them
+against production systems.
 
 ## Packaging
 

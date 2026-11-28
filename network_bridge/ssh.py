@@ -1,0 +1,261 @@
+"""Pinned native OpenSSH paths; no implicit config or connection fallback."""
+
+import asyncio
+import os
+import re
+import shlex
+import stat
+from dataclasses import dataclass, replace
+from ipaddress import IPv4Address
+from pathlib import Path
+
+from network_bridge.model import Cleanup, ErrorCode, Host, OperationError, OpResult
+from network_bridge.process import Child, CommandResult, run, spawn, terminate
+from network_bridge.recovery import atomic_private_write, private_directory
+
+SSH = "/usr/bin/ssh"
+SFTP = "/usr/bin/sftp"
+
+
+@dataclass(frozen=True)
+class SshPath:
+    config: Path
+    alias: str
+    control: Path | None = None
+    host: Host | None = None
+    address: str | None = None
+    entry_address: str | None = None
+    host_key: str | None = None
+    known_hosts: Path | None = None
+
+
+def _safe_path(path: Path) -> str:
+    value = str(path)
+    if not path.is_absolute() or not re.fullmatch(r"/[a-zA-Z0-9_./ -]+", value):
+        raise OperationError(ErrorCode.PATH_UNSAFE, "Unsupported SSH path")
+    return value
+
+
+def _quote(value: str) -> str:
+    # OpenSSH configuration quoting is not shell quoting.
+    if not value or any(c in value for c in '\n\r\x00"%\\'):
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Unsafe SSH configuration value")
+    return '"' + value + '"'
+
+
+def _validate_alias(alias: str) -> None:
+    if not re.fullmatch(r"nb-[a-z0-9-]+", alias):
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid internal SSH alias")
+
+
+def write_config(
+    path: Path,
+    alias: str,
+    host: Host,
+    address: str,
+    known_hosts: Path,
+    jump: SshPath | None = None,
+) -> SshPath:
+    """Pin the already selected address and the original trust identity."""
+    _validate_alias(alias)
+    if (
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", host.host)
+        or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", host.user)
+        or type(host.port) is not int
+        or not 1 <= host.port <= 65535
+    ):
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid SSH endpoint")
+    _safe_path(path)
+    _safe_path(known_hosts)
+    trust_name = host.host if host.port == 22 else f"[{host.host}]:{host.port}"
+    lines = [
+        f"Host {alias}",
+        f"  HostName {IPv4Address(address)}",
+        f"  User {host.user}",
+        f"  Port {host.port}",
+        f"  HostKeyAlias {_quote(trust_name)}",
+        f"  UserKnownHostsFile {_quote(str(known_hosts))}",
+        "  StrictHostKeyChecking yes",
+        "  UpdateHostKeys no",
+        "  ForwardAgent no",
+        "  ControlMaster no",
+        "  ControlPersist no",
+        "  ServerAliveInterval 5",
+        "  ServerAliveCountMax 3",
+        "  ConnectTimeout 10",
+        "  ForwardX11 no",
+        "  PermitLocalCommand no",
+    ]
+    if host.identity_file is not None:
+        identity = Path(host.identity_file)
+        _safe_path(identity)
+        lines += [f"  IdentityFile {_quote(str(identity))}", "  IdentitiesOnly yes"]
+    if jump is not None:
+        _validate_alias(jump.alias)
+        if jump.control is None:
+            raise OperationError(ErrorCode.INVALID_SCOPE, "Missing Bridge master")
+        tokens = [
+            SSH,
+            "-F",
+            _safe_path(jump.config),
+            "-S",
+            _safe_path(jump.control),
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ProxyCommand=/bin/false",
+            "-W",
+            "%h:%p",
+            jump.alias,
+        ]
+        lines.append("  ProxyCommand " + shlex.join(tokens))
+    atomic_private_write(path, ("\n".join(lines) + "\n").encode())
+    return SshPath(
+        path,
+        alias,
+        host=host,
+        address=str(IPv4Address(address)),
+        entry_address=(jump.entry_address or jump.address)
+        if jump
+        else str(IPv4Address(address)),
+        known_hosts=known_hosts,
+    )
+
+
+def build_argv(
+    path: SshPath, mode: str = "command", *, trust: bool = False, batch: bool = True
+) -> tuple[str, ...]:
+    """Build a native prefix; explicit trust mode is interactive and non-forwarding."""
+    _validate_alias(path.alias)
+    try:
+        info = path.config.lstat()
+        directory = path.config.parent.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or not stat.S_ISDIR(directory.st_mode)
+            or directory.st_uid != os.getuid()
+            or directory.st_mode & 0o077
+            or any(p.is_symlink() for p in path.config.parents)
+        ):
+            raise OperationError(ErrorCode.PATH_UNSAFE, "Untrusted private SSH config")
+    except OSError as exc:
+        raise OperationError(ErrorCode.PATH_UNSAFE, "SSH config unavailable") from exc
+    if mode not in {"command", "shell", "sftp", "forward", "master"}:
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid SSH mode")
+    if trust and (batch or mode != "shell" or path.control is not None):
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid trust interaction")
+    argv = [SFTP if mode == "sftp" else SSH, "-F", _safe_path(path.config)]
+    argv += ["-o", "BatchMode=yes" if batch else "BatchMode=no"]
+    if trust:
+        argv += ["-o", "StrictHostKeyChecking=ask"]
+    if mode in {"command", "shell", "sftp", "master"}:
+        argv += ["-o", "ClearAllForwardings=yes"]
+    if path.control is not None and mode not in {"forward", "master"}:
+        argv += [
+            "-S" if mode != "sftp" else "-o",
+            _safe_path(path.control)
+            if mode != "sftp"
+            else "ControlPath=" + _safe_path(path.control),
+            "-o",
+            "ProxyCommand=/bin/false",
+        ]
+    if mode == "shell":
+        argv += ["-t"]
+    return tuple(argv)
+
+
+@dataclass
+class ManagementHandle:
+    path: SshPath
+    child: Child
+
+
+async def acquire_management(path: SshPath) -> ManagementHandle:
+    """Start a private foreground master using previously available authentication."""
+    if path.control is None:
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Missing ControlPath")
+    private_directory(path.control.parent)
+    if (
+        len(str(path.control).encode()) >= 100
+        or path.control.exists()
+        or path.control.is_symlink()
+    ):
+        raise OperationError(ErrorCode.NETWORK_CONFLICT, "Unavailable ControlPath")
+    child = await spawn(
+        build_argv(path, "master")
+        + ("-v", "-M", "-N", "-T", "-S", str(path.control), path.alias),
+        parent_death=True,
+    )
+    loop = asyncio.get_running_loop()
+    try:
+        end = loop.time() + 10
+        while loop.time() < end and child.process.returncode is None:
+            if path.control.is_socket():
+                result = await run(
+                    (
+                        SSH,
+                        "-F",
+                        str(path.config),
+                        "-S",
+                        str(path.control),
+                        "-O",
+                        "check",
+                        path.alias,
+                    ),
+                    min(end, loop.time() + 2),
+                )
+                if (
+                    result.returncode == 0
+                    and not result.timeout
+                    and not result.truncated
+                    and f"pid={child.process.pid}".encode() in result.stderr
+                ):
+                    fingerprint = re.search(
+                        rb"Server host key: [^ ]+ (SHA256:[A-Za-z0-9+/=]+)",
+                        child.stderr,
+                    )
+                    if fingerprint is None:
+                        raise OperationError(
+                            ErrorCode.HOST_KEY_UNTRUSTED,
+                            "Actual host key evidence unavailable",
+                        )
+                    return ManagementHandle(
+                        replace(path, host_key=fingerprint[1].decode()), child
+                    )
+            await asyncio.sleep(0.05)
+        raise OperationError(ErrorCode.AUTH_FAILED, "SSH management not established")
+    except BaseException:
+        await terminate(child, loop.time() + 7)
+        raise
+
+
+async def release_management(handle: ManagementHandle) -> OpResult:
+    """Terminate the actual owned master and verify the control socket is gone."""
+    result = await terminate(handle.child, asyncio.get_running_loop().time() + 7)
+    if handle.path.control.exists() or handle.path.control.is_symlink():
+        return OpResult(
+            "Unknown",
+            error_code=ErrorCode.CLEANUP_PENDING,
+            message="Control socket remains",
+            cleanup=Cleanup.PENDING,
+        )
+    return result
+
+
+async def run_checked(
+    path: SshPath, argv: tuple[str, ...], deadline: float
+) -> CommandResult:
+    """Run an internal fixed command using shell-safe argument encoding."""
+    if not argv or not argv[0].startswith("/") or any("\x00" in part for part in argv):
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid remote command")
+    result = await run(build_argv(path) + (path.alias, shlex.join(argv)), deadline)
+    if result.timeout or result.truncated or result.returncode:
+        raise OperationError(
+            ErrorCode.TIMEOUT if result.timeout else ErrorCode.NATIVE_EXIT,
+            "Remote command failed",
+        )
+    return result

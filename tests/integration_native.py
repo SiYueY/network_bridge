@@ -1,0 +1,369 @@
+"""Opt-in native integration: execute only inside the isolated SSH lab."""
+
+import asyncio
+import os
+import pty
+import select
+import signal
+import time
+from dataclasses import replace
+from pathlib import Path
+
+from network_bridge.files import TransferSpec, download, open_native, upload
+from network_bridge.internet import InternetSpec, start_internet
+from network_bridge.model import Cleanup, Host, OperationError, Profile, Remote
+from network_bridge.session import (
+    Confirmation,
+    ManagedFileRequest,
+    MappingSpec,
+    PreparedOperation,
+    Session,
+)
+from network_bridge.shell import open_local, open_remote
+from network_bridge.ssh import (
+    acquire_management,
+    release_management,
+    run_checked,
+    write_config,
+)
+from network_bridge.tcp import ForwardSpec, start_forward
+from network_bridge.terminal import Terminal
+
+
+async def refused(operation):
+    try:
+        await operation
+    except OperationError:
+        return
+    raise AssertionError("Unsafe operation was accepted")
+
+
+async def echo(reader, writer):
+    try:
+        while data := await reader.read(4096):
+            writer.write(data)
+            await writer.drain()
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def http(reader, writer):
+    try:
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nNB-OK!"
+        )
+        await writer.drain()
+    except asyncio.IncompleteReadError:
+        pass
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def exchange(port):
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(b"native data")
+    await writer.drain()
+    assert await asyncio.wait_for(reader.readexactly(11), 3) == b"native data"
+    return reader, writer
+
+
+async def request(port):
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(
+            b"GET http://127.0.0.1:19000/ HTTP/1.1\r\nHost: 127.0.0.1:19000\r\nConnection: close\r\n\r\n"
+        )
+        await writer.drain()
+        assert b"NB-OK!" in await asyncio.wait_for(reader.read(), 5)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def start(session, spec):
+    prepared = await session.prepare(spec)
+    assert isinstance(prepared, PreparedOperation), prepared
+    result = await session.start(
+        prepared.request_id,
+        Confirmation(prepared.request_id, prepared.session_id, prepared.scope),
+    )
+    assert result.state == "Ready", result
+    return result.unit_id
+
+
+async def main(work, path, file_path, known):
+    original = known.read_text()
+    known.write_text("")
+    await refused(
+        run_checked(path, ("/bin/true",), asyncio.get_running_loop().time() + 4)
+    )
+    known.write_text(original)
+    wrong = write_config(
+        work / "wrong.conf",
+        "nb-wrong",
+        replace(path.host, identity_file=str(work / "wrong")),
+        "127.0.0.1",
+        known,
+    )
+    await refused(
+        run_checked(wrong, ("/bin/true",), asyncio.get_running_loop().time() + 4)
+    )
+    handle = await acquire_management(replace(path, control=work / "ctl"))
+    try:
+        assert handle.path.host_key.startswith("SHA256:")
+        jumped = write_config(
+            work / "jump.conf", "nb-jump", path.host, "127.0.0.1", known, handle.path
+        )
+        result = await run_checked(
+            jumped, ("/bin/echo", "jump-ok"), asyncio.get_running_loop().time() + 5
+        )
+        assert result.stdout.strip() == b"jump-ok"
+    finally:
+        assert (await release_management(handle)).cleanup is Cleanup.CONFIRMED
+    await refused(
+        run_checked(jumped, ("/bin/true",), asyncio.get_running_loop().time() + 5)
+    )
+    print("SSH trust, authentication, native jump and no fallback: PASS", flush=True)
+
+    session = Session()
+    assert (
+        await session.select(
+            Profile("direct", (("robot", Remote("127.0.0.1", path.host)),))
+        )
+    ).state == "Selected"
+    server = await asyncio.start_server(echo, "127.0.0.1", 19000)
+    try:
+        await refused(
+            start_forward(path, ForwardSpec("reverse", 19002, "127.0.0.1", 19000))
+        )
+        left = await start(
+            session,
+            MappingSpec(path, ForwardSpec("local", 19001, "127.0.0.1", 19000), "robot"),
+        )
+        right = await start(
+            session,
+            MappingSpec(
+                path, ForwardSpec("reverse", 19002, "127.0.0.1", 19000, True), "robot"
+            ),
+        )
+        ra, wa = await exchange(19001)
+        rb, wb = await exchange(19002)
+        try:
+            assert (await session.stop(left)).cleanup is Cleanup.CONFIRMED
+            assert await asyncio.wait_for(ra.read(), 3) == b""
+            wb.write(b"still alive")
+            await wb.drain()
+            assert await asyncio.wait_for(rb.readexactly(11), 3) == b"still alive"
+            assert (await session.stop(right)).cleanup is Cleanup.CONFIRMED
+            assert await asyncio.wait_for(rb.read(), 3) == b""
+        finally:
+            wa.close()
+            wb.close()
+            await asyncio.gather(wa.wait_closed(), wb.wait_closed())
+    finally:
+        await session.disconnect()
+        server.close()
+        await server.wait_closed()
+    print("Session mapping, independent stop, active-channel close: PASS", flush=True)
+
+    server = await asyncio.start_server(http, "127.0.0.1", 19000)
+    direct = None
+    external = None
+    try:
+        direct = await start_internet(
+            path,
+            InternetSpec(
+                "direct",
+                19003,
+                19004,
+                reverse_policy_confirmed=True,
+                scope_confirmed=True,
+            ),
+        )
+        await request(19004)
+        reader, writer = await asyncio.open_connection("127.0.0.1", 19004)
+        writer.write(
+            b"CONNECT 127.0.0.1:19000 HTTP/1.1\r\nHost: 127.0.0.1:19000\r\n\r\n"
+        )
+        await writer.drain()
+        assert b"200" in await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+        writer.write(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        await writer.drain()
+        assert b"NB-OK!" in await asyncio.wait_for(reader.read(), 5)
+        writer.close()
+        await writer.wait_closed()
+        external = await start_internet(
+            path,
+            InternetSpec(
+                "proxy",
+                19003,
+                19005,
+                reverse_policy_confirmed=True,
+                scope_confirmed=True,
+            ),
+        )
+        await request(19005)
+        assert external.proxy is None
+        assert (await external.stop()).cleanup is Cleanup.CONFIRMED
+        external = None
+        await request(19004)
+        assert (await direct.stop()).cleanup is Cleanup.CONFIRMED
+        direct = None
+    finally:
+        if external:
+            await external.stop()
+        if direct:
+            await direct.stop()
+        server.close()
+        await server.wait_closed()
+    print("HTTP, CONNECT, external proxy ownership: PASS", flush=True)
+
+    handle = await acquire_management(replace(file_path, control=work / "sftpctl"))
+    try:
+        source = work / "source"
+        data = b"native verified file\n" * 100
+        source.write_bytes(data)
+        dest = work / "remote"
+        spec = TransferSpec(
+            source,
+            str(dest),
+            4096,
+            len(data),
+            10_000_000,
+            True,
+            hardlink_confirmed=True,
+            same_object_confirmed=True,
+        )
+        result = await upload(handle.path, spec)
+        assert (result.commit, result.verification, result.cleanup) == (
+            "committed",
+            "verified",
+            Cleanup.CONFIRMED,
+        ), result
+        assert dest.read_bytes() == data
+        result = await upload(handle.path, spec)
+        assert (
+            result.commit == "not_committed" and result.cleanup is Cleanup.CONFIRMED
+        ), result
+        target = work / "download"
+        result = await download(handle.path, replace(spec, local_path=target))
+        assert (result.commit, result.verification) == ("committed", "verified"), result
+        assert target.read_bytes() == data
+        target.write_bytes(b"existing")
+        result = await download(handle.path, replace(spec, local_path=target))
+        assert (
+            result.commit == "not_committed" and target.read_bytes() == b"existing"
+        ), result
+        result = await download(
+            handle.path, replace(spec, local_path=target, overwrite=True)
+        )
+        assert result.commit == "committed" and target.read_bytes() == data, result
+        await refused(upload(handle.path, replace(spec, expected_size=len(data) + 1)))
+    finally:
+        assert (await release_management(handle)).cleanup is Cleanup.CONFIRMED
+    print(
+        "SFTP-only managed upload/download, no-clobber, overwrite, size mismatch: PASS",
+        flush=True,
+    )
+    from network_bridge.recovery import InstanceLock, RiskJournal
+
+    with InstanceLock(work / "state"):
+        journal = RiskJournal(work / "state")
+        session = Session(journal)
+        assert (
+            await session.select(
+                Profile("direct", (("files", Remote("127.0.0.1", file_path.host)),))
+            )
+        ).state == "Selected"
+        destination = work / "session-upload"
+        file_request = ManagedFileRequest(
+            file_path, "files", "upload", replace(spec, target_path=str(destination))
+        )
+        prepared = await session.prepare(file_request)
+        assert isinstance(prepared, PreparedOperation), prepared
+        result = await session.start(
+            prepared.request_id,
+            Confirmation(prepared.request_id, prepared.session_id, prepared.scope),
+        )
+        assert result.commit == "committed" and result.verification == "verified", (
+            result
+        )
+        assert destination.read_bytes() == data and not journal.records
+        assert (await session.disconnect()).cleanup is Cleanup.CONFIRMED
+    print("Session managed task and durable stage cleanup: PASS", flush=True)
+
+
+def tty_test(operation, prompt, command, expected):
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            result = asyncio.run(operation())
+            assert result == 0 and os.tcgetpgrp(0) == os.getpgrp(), result
+            os._exit(0)
+        except BaseException:
+            import traceback
+
+            traceback.print_exc()
+            os._exit(1)
+    output = b""
+    sent = False
+    deadline = time.monotonic() + 15
+    try:
+        while time.monotonic() < deadline:
+            if select.select([fd], [], [], 0.1)[0]:
+                try:
+                    data = os.read(fd, 8192)
+                except OSError:
+                    break
+                if not data:
+                    break
+                output += data
+                if not sent and prompt in output:
+                    os.write(fd, command)
+                    sent = True
+        found, status = os.waitpid(pid, os.WNOHANG)
+        if not found:
+            raise AssertionError(f"TTY timed out: {output!r}")
+        pid = 0
+        assert os.waitstatus_to_exitcode(status) == 0 and expected in output, output
+    finally:
+        os.close(fd)
+        if pid:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+
+
+if __name__ == "__main__":
+    work = Path(os.environ["WORK"])
+    known = work / "known_hosts"
+    host = Host("127.0.0.1", "root", 2222, str(work / "key"))
+    path = write_config(work / "ssh.conf", "nb-native", host, "127.0.0.1", known)
+    file_path = write_config(
+        work / "files.conf", "nb-files", replace(host, port=2223), "127.0.0.1", known
+    )
+    asyncio.run(main(work, path, file_path, known))
+    tty_test(
+        lambda: open_remote(Terminal(), path),
+        b"#",
+        b"printf 'NB-SHELL-%s\\n' OK; exit\n",
+        b"NB-SHELL-OK",
+    )
+    tty_test(
+        lambda: open_native(Terminal(), file_path, 4096),
+        b"sftp>",
+        f"put {work}/source {work}/native\nget {work}/native {work}/native-copy\nbye\n".encode(),
+        b"Fetching",
+    )
+    assert (work / "native-copy").read_bytes() == (work / "source").read_bytes()
+    tty_test(
+        lambda: open_local(
+            Terminal(), Path("/bin/sh"), {"NB_TEST": "child-only", "PS1": "NB-PROMPT> "}
+        ),
+        b"NB-PROMPT>",
+        b"printf 'ENV-%s\\n' \"$NB_TEST\"; exit\n",
+        b"ENV-child-only",
+    )
+    print("Native SSH and SFTP PTY, local child environment: PASS", flush=True)

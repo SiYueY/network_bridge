@@ -1,0 +1,327 @@
+"""Temporary remote DDS Router deployment and heartbeat ownership."""
+
+import asyncio
+import hashlib
+import json
+import re
+import shlex
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from network_bridge.dds.access import (
+    DirectAccess,
+    bindings_match,
+    start_local_config,
+    verify_artifact,
+)
+from network_bridge.dds.configuration import generate_configs
+from network_bridge.dds.discovery import Directory
+from network_bridge.model import Cleanup, DdsIntent, ErrorCode, OperationError, OpResult
+from network_bridge.network import parse_addresses, parse_route, route_to
+from network_bridge.process import Child, run, spawn, terminate
+from network_bridge.recovery import RiskJournal, private_directory
+from network_bridge.ssh import SshPath, build_argv, run_checked
+
+
+def _path_arg(path: str) -> str:
+    if not re.fullmatch(r"/[A-Za-z0-9_./ -]+", path) or any(
+        p in {".", ".."} for p in path.split("/")
+    ):
+        raise OperationError(ErrorCode.PATH_UNSAFE, "Unsafe deployment path")
+    return '"' + path + '"'
+
+
+async def _remote(path: SshPath, *argv: str, timeout: float = 10) -> bytes:
+    result = await run_checked(path, argv, asyncio.get_running_loop().time() + timeout)
+    return result.stdout
+
+
+async def _deploy(
+    path: SshPath, artifact: Path, configuration: str, runtime: Path
+) -> str:
+    """Upload only fixed files into a freshly created remote private directory."""
+    arch = (await _remote(path, "/usr/bin/uname", "-m")).decode().strip()
+    digest = await asyncio.to_thread(verify_artifact, artifact, arch)
+    raw = await _remote(path, "/usr/bin/mktemp", "-d", "/tmp/nb-XXXXXXXXXX")
+    work = raw.decode().strip()
+    if not re.fullmatch(r"/tmp/nb-[A-Za-z0-9]+", work):
+        raise OperationError(
+            ErrorCode.CLEANUP_PENDING, "Remote staging identity unknown"
+        )
+    try:
+        with tempfile.TemporaryDirectory(prefix="deploy-", dir=runtime) as temp:
+            config = Path(temp) / "router.yaml"
+            config.write_text(configuration)
+            wrapper = Path(__file__).with_name("lease.sh")
+            pairs = (
+                (artifact, "router.AppImage"),
+                (config, "router.yaml"),
+                (wrapper, "lease.sh"),
+            )
+            commands = [
+                "put " + _path_arg(str(src)) + " " + _path_arg(work + "/" + dst)
+                for src, dst in pairs
+            ]
+            result = await run(
+                build_argv(path, "sftp") + ("-b", "-", path.alias),
+                asyncio.get_running_loop().time() + 60,
+                input_data=("\n".join(commands) + "\n").encode(),
+            )
+            if result.timeout or result.returncode or result.truncated:
+                raise OperationError(ErrorCode.NATIVE_EXIT, "Router deployment failed")
+            await _remote(path, "/usr/bin/chmod", "700", work + "/router.AppImage")
+            observed = await _remote(
+                path, "/usr/bin/sha256sum", *(work + "/" + name for _, name in pairs)
+            )
+            expected = [
+                digest,
+                hashlib.sha256(configuration.encode()).hexdigest(),
+                hashlib.sha256(wrapper.read_bytes()).hexdigest(),
+            ]
+            if [line.split()[0] for line in observed.decode().splitlines()] != expected:
+                raise OperationError(
+                    ErrorCode.ARTIFACT_INVALID, "Remote deployment digest mismatch"
+                )
+        return work
+    except BaseException:
+        # The directory is exclusive; remove only the known files, not unknown contents.
+        try:
+            await _remote(
+                path,
+                "/usr/bin/rm",
+                "-f",
+                "--",
+                work + "/router.AppImage",
+                work + "/router.yaml",
+                work + "/lease.sh",
+            )
+            await _remote(path, "/usr/bin/rmdir", "--", work)
+        except OperationError:
+            raise OperationError(
+                ErrorCode.CLEANUP_PENDING, "Remote staging retained: " + work
+            ) from None
+        raise
+
+
+async def _heartbeat(child: Child) -> None:
+    while child.process.returncode is None:
+        try:
+            child.process.stdin.write(b"HEARTBEAT\n")
+            await asyncio.wait_for(child.process.stdin.drain(), 3)
+        except (OSError, asyncio.TimeoutError):
+            return
+        await asyncio.sleep(5)
+
+
+@dataclass
+class BridgedAccess:
+    remote: Child
+    local: DirectAccess | None
+    directory: Directory
+    path: SshPath
+    work: str
+    heartbeat: asyncio.Task
+    journal: RiskJournal | None = None
+    unit_id: str = ""
+    cleaned: bool = False
+
+    @property
+    def child(self) -> Child:
+        return self.remote
+
+    async def stop(self) -> OpResult:
+        """Stop Local first, then revoke the remote lease and verify its directory."""
+        if self.cleaned:
+            return OpResult("Stopped")
+        pending = False
+        if self.local is not None:
+            result = await self.local.stop()
+            pending = result.cleanup is not Cleanup.CONFIRMED
+        self.heartbeat.cancel()
+        await asyncio.gather(self.heartbeat, return_exceptions=True)
+        loop = asyncio.get_running_loop()
+        try:
+            if self.remote.process.returncode is None:
+                self.remote.process.stdin.write(b"STOP\n")
+                await asyncio.wait_for(self.remote.process.stdin.drain(), 3)
+                self.remote.process.stdin.close()
+            await asyncio.wait_for(self.remote.process.wait(), 28)
+            await asyncio.wait_for(
+                asyncio.shield(asyncio.gather(*self.remote.drains)), 2
+            )
+            if b"NB_CLEANUP confirmed" not in self.remote.stdout:
+                pending = True
+            await _remote(self.path, "/usr/bin/test", "!", "-e", self.work)
+        except (OperationError, OSError, asyncio.TimeoutError):
+            await terminate(self.remote, loop.time() + 7)
+            pending = True
+        if pending:
+            return OpResult(
+                "Unknown",
+                error_code=ErrorCode.CLEANUP_PENDING,
+                message="Remote lease or local cleanup not confirmed",
+                cleanup=Cleanup.PENDING,
+                retained_artifacts=(self.work,),
+            )
+        if self.journal is not None:
+            self.journal.finish(self.unit_id, "remote_router")
+        self.cleaned = True
+        return OpResult("Stopped")
+
+
+async def start_bridged(
+    policy: DdsIntent,
+    path: SshPath,
+    local_artifact: Path,
+    bridge_artifact: Path,
+    runtime: Path,
+    *,
+    preview: bool,
+    source_isolated: bool,
+    budget_confirmed: bool,
+    journal: RiskJournal | None = None,
+    unit_id: str = "",
+) -> BridgedAccess:
+    """Deploy a temporary Router over an already authenticated Bridge path."""
+    if path.control is None or not source_isolated or not budget_confirmed:
+        raise OperationError(
+            ErrorCode.CONFIRMATION_REQUIRED, "Bridge scope not confirmed"
+        )
+    if policy.reclaim and not preview:
+        raise OperationError(
+            ErrorCode.INVALID_SCOPE, "Live reclaim qualification unavailable"
+        )
+    configurations = generate_configs("bridged", policy, preview=preview)
+    config = configurations.bridge
+    if config is None:
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Missing Bridge config")
+    remote_addresses = parse_addresses(
+        await _remote(path, "/usr/sbin/ip", "-j", "-4", "address", "show")
+    )
+    actual_ips = {a.address for a in remote_addresses if a.up}
+    wanted = {
+        ip
+        for p in json.loads(config)["participants"]
+        for ip in p.get("whitelist-interfaces", [])
+    }
+    if not wanted <= actual_ips:
+        raise OperationError(ErrorCode.PATH_UNKNOWN, "Bridge interface not active")
+    if not preview:
+        local_route = await route_to(policy.bridge_wan_ip)
+        remote_route = parse_route(
+            await _remote(
+                path, "/usr/sbin/ip", "-j", "-4", "route", "get", policy.local_wan_ip
+            ),
+            policy.local_wan_ip,
+        )
+        if (
+            local_route.source != policy.local_wan_ip
+            or remote_route.source != policy.bridge_wan_ip
+        ):
+            raise OperationError(ErrorCode.PATH_UNKNOWN, "WAN route/interface mismatch")
+    private_directory(runtime)
+    if journal is not None:
+        if path.host_key is None:
+            raise OperationError(
+                ErrorCode.HOST_KEY_UNTRUSTED, "Missing verified Bridge host key"
+            )
+        journal.begin(
+            unit_id,
+            "remote_router",
+            {"config_sha256": hashlib.sha256(config.encode()).hexdigest()},
+            path.host_key,
+        )
+    try:
+        work = await _deploy(path, bridge_artifact, config, runtime)
+    except OperationError as exc:
+        if journal is not None and exc.code is not ErrorCode.CLEANUP_PENDING:
+            journal.finish(unit_id, "remote_router")
+        raise
+    directory = Directory(
+        work,
+        frozenset(
+            p["name"] for p in json.loads(config)["participants"] if p["kind"] != "echo"
+        ),
+    )
+    command = shlex.join(("/bin/bash", work + "/lease.sh", work))
+    try:
+        child = await spawn(
+            build_argv(path) + (path.alias, command),
+            pipe_stdin=True,
+            stdout_consumer=directory.feed,
+        )
+    except BaseException:
+        raise OperationError(
+            ErrorCode.CLEANUP_PENDING, "Remote staging retained: " + work
+        ) from None
+    heartbeat = asyncio.create_task(_heartbeat(child))
+    access = BridgedAccess(
+        child, None, directory, path, work, heartbeat, journal, unit_id
+    )
+    loop = asyncio.get_running_loop()
+    try:
+        end = loop.time() + 15
+        while loop.time() < end and child.process.returncode is None:
+            owner = re.search(rb"NB_OWNER (\d+) (\d+) ([0-9a-f-]+)", child.stdout)
+            if owner and b"DDS Router running." in child.stdout:
+                group = int(owner[1])
+                # Verify the lease leader is the current remote group, not merely a PID string.
+                raw = await _remote(path, "/usr/bin/cat", f"/proc/{group}/stat")
+                fields = raw.decode().rsplit(")", 1)[1].split()
+                if int(fields[2]) != group or fields[19].encode() != owner[2]:
+                    raise OperationError(
+                        ErrorCode.IDENTITY_MISMATCH, "Bridge Router owner changed"
+                    )
+                boot = await _remote(
+                    path, "/usr/bin/cat", "/proc/sys/kernel/random/boot_id"
+                )
+                if boot.strip() != owner[3]:
+                    raise OperationError(ErrorCode.IDENTITY_MISMATCH, "Bridge rebooted")
+                ps = await _remote(path, "/usr/bin/ps", "-eo", "pid=,pgid=")
+                pids = {
+                    int(a)
+                    for a, b in (line.split() for line in ps.decode().splitlines())
+                    if int(b) == group
+                }
+                sockets = await _remote(
+                    path, "/usr/bin/ss", "-H", "-u", "-a", "-n", "-p"
+                )
+                if bindings_match(sockets, pids, config):
+                    if journal is not None:
+                        journal.owned(
+                            unit_id,
+                            "remote_router",
+                            {
+                                "work": work,
+                                "pid": group,
+                                "starttime": owner[2].decode(),
+                                "boot_id": owner[3].decode(),
+                                "config_sha256": hashlib.sha256(
+                                    config.encode()
+                                ).hexdigest(),
+                            },
+                        )
+                    break
+            await asyncio.sleep(0.1)
+        else:
+            raise OperationError(
+                ErrorCode.START_FAILED, "Bridge Router binding not verified"
+            )
+        if configurations.local is not None:
+            access.local = await start_local_config(
+                configurations.local,
+                local_artifact,
+                runtime,
+                False,
+                journal=journal,
+                unit_id=unit_id,
+            )
+        return access
+    except BaseException:
+        result = await access.stop()
+        if result.cleanup is not Cleanup.CONFIRMED:
+            raise OperationError(
+                ErrorCode.CLEANUP_PENDING, "Bridge cleanup not confirmed: " + work
+            ) from None
+        raise
