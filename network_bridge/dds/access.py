@@ -197,6 +197,7 @@ async def start_direct(
     preview: bool,
     source_isolated: bool,
     budget_confirmed: bool,
+    stable_volatile: bool = False,
     journal: RiskJournal | None = None,
     unit_id: str = "",
 ) -> DirectAccess:
@@ -206,11 +207,9 @@ async def start_direct(
             ErrorCode.CONFIRMATION_REQUIRED, "Confirm source isolation and budget"
         )
     # Reclaim requires a live verified QoS contract, not a persisted checkbox.
-    if policy.reclaim and not preview:
-        raise OperationError(
-            ErrorCode.INVALID_SCOPE, "Live reclaim qualification unavailable"
-        )
-    configs = generate_configs("direct", policy, preview=preview)
+    configs = generate_configs(
+        "direct", policy, preview=preview, stable_volatile=stable_volatile
+    )
     configuration = configs.local
     if configuration is None:
         raise OperationError(ErrorCode.INVALID_SCOPE, "Missing direct config")

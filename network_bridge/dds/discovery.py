@@ -166,3 +166,18 @@ class Directory:
                 }
             )
         )
+
+
+def volatile_scope(
+    directory: Directory,
+    allowed: frozenset[tuple[str, str]],
+    participants: frozenset[str],
+) -> bool:
+    """Only observed SET VOLATILE business endpoints satisfy a stable reclaim contract."""
+    if directory.incomplete:
+        return False
+    for event in directory.endpoints.values():
+        if event.participant in participants and (event.name, event.type) in allowed:
+            if ("durability", "VOLATILE", "SET") not in event.qos:
+                return False
+    return True

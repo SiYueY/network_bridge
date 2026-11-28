@@ -3,10 +3,12 @@
 import asyncio
 import os
 import shlex
+import ssl
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
-from network_bridge.model import DdsIntent, Host, TopicRule
+from network_bridge.model import DdsIntent, Host, Remote, TopicRule
 from network_bridge.network import route_to
 from network_bridge.process import run
 from network_bridge.ssh import (
@@ -18,7 +20,14 @@ from network_bridge.ssh import (
 async def main():
     from network_bridge.model import Profile
     from network_bridge.recovery import InstanceLock, RiskJournal
-    from network_bridge.session import Confirmation, DdsSpec, PreparedOperation, Session
+    from network_bridge.session import (
+        Confirmation,
+        DdsSpec,
+        MappingSpec,
+        PreparedOperation,
+        Session,
+    )
+    from network_bridge.tcp import ForwardSpec
 
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
@@ -47,9 +56,21 @@ async def main():
             assert (
                 await session.select(Profile("bridged", (), bridge=host, dds=policy))
             ).state == "Selected"
-            for preview in (False, True):
+            for preview, current in (
+                (False, policy),
+                (True, policy),
+                (False, replace(policy, reclaim=True)),
+            ):
                 spec = DdsSpec(
-                    policy, artifact, work, preview, True, True, path, artifact
+                    current,
+                    artifact,
+                    work,
+                    preview,
+                    True,
+                    True,
+                    path,
+                    artifact,
+                    stable_volatile=current.reclaim,
                 )
                 prepared = await session.prepare(spec)
                 assert isinstance(prepared, PreparedOperation), prepared
@@ -70,6 +91,57 @@ async def main():
                     )
                 try:
                     loop = asyncio.get_running_loop()
+                    if (
+                        not preview
+                        and not current.reclaim
+                        and "REMOTE_IP" in os.environ
+                    ):
+                        # Real Local->Bridge->LAN Remote, plus TLS validation without changing identity.
+                        original_id = session.snapshot().session_id
+                        profile = session.snapshot().profile
+                        selected = await session.select(
+                            replace(
+                                profile,
+                                remotes=(("robot", Remote(os.environ["REMOTE_IP"])),),
+                            )
+                        )
+                        assert (
+                            selected.state == "Selected"
+                            and session.snapshot().session_id == original_id
+                        )
+                        mapping = MappingSpec(
+                            path,
+                            ForwardSpec("local", 19443, os.environ["REMOTE_IP"], 9443),
+                            "bridge",
+                        )
+                        p = await session.prepare(mapping)
+                        assert isinstance(p, PreparedOperation), p
+                        mapped = await session.start(
+                            p.request_id,
+                            Confirmation(p.request_id, p.session_id, p.scope),
+                        )
+                        assert mapped.state == "Ready", mapped
+                        context = ssl.create_default_context(cafile="/keys/tls.crt")
+                        reader, writer = await asyncio.open_connection(
+                            "127.0.0.1",
+                            19443,
+                            ssl=context,
+                            server_hostname="nb-fixture",
+                        )
+                        writer.write(b"GET / HTTP/1.0\r\n\r\n")
+                        await writer.drain()
+                        response = await asyncio.wait_for(reader.read(4096), 5)
+                        assert b"200 ok" in response.lower(), response
+                        writer.close()
+                        await writer.wait_closed()
+                        assert (
+                            await session.stop(mapped.unit_id)
+                        ).cleanup.value == "Confirmed"
+                        assert session.snapshot().units[0].unit_id == result.unit_id
+                        print(
+                            "THREE-HOST MAPPING: TLS identity preserved, DDS unaffected",
+                            flush=True,
+                        )
                     command = shlex.join(
                         (
                             "/usr/bin/env",
@@ -105,6 +177,8 @@ async def main():
                     print(
                         "SESSION BRIDGED PREVIEW",
                         preview,
+                        "reclaim",
+                        current.reclaim,
                         a.stdout.decode().splitlines()[-1],
                         b.stdout.decode().splitlines()[-1],
                         flush=True,

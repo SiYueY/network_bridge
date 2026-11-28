@@ -180,6 +180,7 @@ async def start_bridged(
     preview: bool,
     source_isolated: bool,
     budget_confirmed: bool,
+    stable_volatile: bool = False,
     journal: RiskJournal | None = None,
     unit_id: str = "",
 ) -> BridgedAccess:
@@ -188,11 +189,9 @@ async def start_bridged(
         raise OperationError(
             ErrorCode.CONFIRMATION_REQUIRED, "Bridge scope not confirmed"
         )
-    if policy.reclaim and not preview:
-        raise OperationError(
-            ErrorCode.INVALID_SCOPE, "Live reclaim qualification unavailable"
-        )
-    configurations = generate_configs("bridged", policy, preview=preview)
+    configurations = generate_configs(
+        "bridged", policy, preview=preview, stable_volatile=stable_volatile
+    )
     config = configurations.bridge
     if config is None:
         raise OperationError(ErrorCode.INVALID_SCOPE, "Missing Bridge config")

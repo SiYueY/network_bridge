@@ -13,6 +13,7 @@ from uuid import uuid4
 from network_bridge.config import validate
 from network_bridge.dds.access import DirectAccess, start_direct, verify_artifact
 from network_bridge.dds.bridge import BridgedAccess, start_bridged
+from network_bridge.dds.discovery import volatile_scope
 from network_bridge.dds.environment import child_environment, write_environment
 from network_bridge.files import TransferSpec, download, open_native, upload
 from network_bridge.internet import InternetAccess, InternetSpec, start_internet
@@ -49,6 +50,7 @@ class DdsSpec:
     budget_confirmed: bool
     bridge_path: SshPath | None = None
     bridge_artifact: Path | None = None
+    stable_volatile: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,6 +140,7 @@ class SessionSnapshot:
     state: str
     units: tuple[UnitSnapshot, ...]
     pending: tuple[OpResult, ...]
+    last_failure: OpResult | None = None
 
 
 @dataclass
@@ -192,6 +195,7 @@ class Session:
         self._stop_locks: dict[str, asyncio.Lock] = {}
         self._terminal = Terminal()
         self._tasks: dict[str, _ActiveTask] = {}
+        self._last_failure: OpResult | None = None
 
     async def select(self, profile: Profile) -> OpResult:
         try:
@@ -199,16 +203,27 @@ class Session:
         except OperationError as exc:
             return _failure(exc.code, str(exc), self._id)
         async with self._lock:
-            if (
-                self._starting
-                or self._stopping
-                or self._units
-                or self._tasks
-                or self._pending
-            ):
+            if self._starting or self._stopping or self._pending:
                 return _failure(
                     ErrorCode.BUSY, "Stop or verify existing resources first", self._id
                 )
+            if self._units or self._tasks:
+                # Adding an unrelated Remote does not replace existing live scope.
+                old = self._profile
+                if (
+                    old is None
+                    or replace(validated, remotes=old.remotes) != old
+                    or any(
+                        dict(validated.remotes).get(name) != remote
+                        for name, remote in old.remotes
+                    )
+                ):
+                    return _failure(
+                        ErrorCode.BUSY, "Active scope cannot be replaced", self._id
+                    )
+                self._clear_request()
+                self._profile = validated
+                return OpResult("Selected", session_id=self._id)
             self._clear_request()
             if self._profile != validated:
                 self._id = uuid4().hex
@@ -277,6 +292,11 @@ class Session:
 
     async def _facts(self, spec: OperationSpec) -> tuple[str, ...]:
         if isinstance(spec, DdsSpec):
+            if spec.policy.reclaim and not spec.preview and not spec.stable_volatile:
+                raise OperationError(
+                    ErrorCode.CONFIRMATION_REQUIRED,
+                    "Reclaim requires confirmed stable volatile QoS",
+                )
             if self._profile is None:
                 raise OperationError(ErrorCode.INVALID_SCOPE, "Select a profile")
             digest = await asyncio.to_thread(
@@ -732,6 +752,7 @@ class Session:
                         preview=spec.preview,
                         source_isolated=spec.source_isolated,
                         budget_confirmed=spec.budget_confirmed,
+                        stable_volatile=spec.stable_volatile,
                         journal=self._journal,
                         unit_id=unit_id,
                     )
@@ -743,6 +764,7 @@ class Session:
                         preview=spec.preview,
                         source_isolated=spec.source_isolated,
                         budget_confirmed=spec.budget_confirmed,
+                        stable_volatile=spec.stable_volatile,
                         journal=self._journal,
                         unit_id=unit_id,
                     )
@@ -840,6 +862,30 @@ class Session:
                 )
             else:
                 children = (handle.child,)
+            if (
+                isinstance(unit.spec, DdsSpec)
+                and not unit.spec.preview
+                and unit.spec.policy.reclaim
+            ):
+                allowed = frozenset(
+                    (rule.name, rule.type) for rule in unit.spec.policy.allowlist
+                )
+                valid = volatile_scope(
+                    handle.directory, allowed, frozenset({"lan", "local"})
+                )
+                if isinstance(handle, BridgedAccess) and handle.local is not None:
+                    valid = valid and volatile_scope(
+                        handle.local.directory, allowed, frozenset({"local"})
+                    )
+                if not valid:
+                    result = await self.stop(unit_id)
+                    self._last_failure = replace(
+                        result,
+                        state="Failed",
+                        error_code=ErrorCode.ECHO_INCOMPLETE,
+                        message="Reclaim stopped: observed QoS or discovery integrity violates the stable VOLATILE scope",
+                    )
+                    return
             if any(child.process.returncode is not None for child in children) or (
                 isinstance(handle, BridgedAccess)
                 and (
@@ -850,7 +896,13 @@ class Session:
                     )
                 )
             ):
-                await self.stop(unit_id)
+                result = await self.stop(unit_id)
+                self._last_failure = replace(
+                    result,
+                    state="Failed",
+                    error_code=ErrorCode.NATIVE_EXIT,
+                    message="Owned native transport or lease exited unexpectedly",
+                )
                 return
 
     async def cancel(self, request_id: str) -> OpResult:
@@ -1028,5 +1080,10 @@ class Session:
             )
         state = "Stopping" if self._stopping else "Active" if units else "Idle"
         return SessionSnapshot(
-            self._id, self._profile, state, tuple(units), tuple(self._pending)
+            self._id,
+            self._profile,
+            state,
+            tuple(units),
+            tuple(self._pending),
+            self._last_failure,
         )

@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 from network_bridge.dds.configuration import generate_configs
-from network_bridge.dds.discovery import MAX_LINE, Directory, parse_line
+from network_bridge.dds.discovery import MAX_LINE, Directory, parse_line, volatile_scope
 from network_bridge.dds.environment import render_environment
 from network_bridge.model import DdsIntent, OperationError, TopicRule
 
@@ -92,3 +92,13 @@ class DdsTests(unittest.TestCase):
             self.assertEqual(len(fresh.source_topics()), 1)
         directory.feed(b"")
         self.assertTrue(directory.incomplete)
+
+    def test_reclaim_observed_scope(self):
+        directory = Directory("g", frozenset({"lan", "wan"}))
+        directory.feed(EVENT)
+        event = parse_line(EVENT)
+        allowed = frozenset({(event.name, event.type)})
+        self.assertTrue(volatile_scope(directory, allowed, frozenset({"lan"})))
+        directory.feed(EVENT.replace(b"VOLATILE", b"TRANSIENT_LOCAL"))
+        self.assertFalse(volatile_scope(directory, allowed, frozenset({"lan"})))
+        self.assertTrue(volatile_scope(directory, allowed, frozenset({"wan"})))
