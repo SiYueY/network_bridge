@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 from network_bridge.dds.configuration import generate_configs
-from network_bridge.dds.discovery import Directory, parse_line
+from network_bridge.dds.discovery import MAX_LINE, Directory, parse_line
 from network_bridge.dds.environment import render_environment
 from network_bridge.model import DdsIntent, OperationError, TopicRule
 
@@ -63,3 +63,32 @@ class DdsTests(unittest.TestCase):
             self.assertIn("ROS_DOMAIN_ID=42", e.shell)
             self.assertIn("<useBuiltinTransports>false", e.xml)
             self.assertIn("127.0.0.1", e.xml)
+
+    def test_echo_boundaries(self):
+        directory = Directory("restart", frozenset({"lan", "wan"}))
+        # Distinct participant/GUID keys do not collapse same-name/type sources.
+        alternate = EVENT.replace(b"0.0.1.3;", b"0.0.2.3;")
+        different_type = EVENT.replace(b"0.0.1.3;", b"0.0.3.3;").replace(
+            b"LowState_", b"AnotherType_"
+        )
+        wan = EVENT.replace(b";lan}.", b";wan}.")
+        directory.feed(EVENT + alternate + different_type + wan)
+        self.assertEqual(len(directory.endpoints), 4)
+        self.assertEqual(len(directory.source_topics()), 2)
+        self.assertFalse(directory.incomplete)
+        self.assertEqual(
+            parse_line(EVENT.replace(b"Level(SET)", b"Level(UNKNOWN)")).qos[0][2],
+            "UNKNOWN",
+        )
+        for invalid in (
+            b"New endpoint discovered: invalid\n",
+            EVENT.replace(b"LowState_", b"\xff"),
+            b"New endpoint discovered: " + b"x" * MAX_LINE + b"\n",
+        ):
+            fresh = Directory("g", frozenset({"lan"}))
+            fresh.feed(invalid)
+            fresh.feed(EVENT)
+            self.assertTrue(fresh.incomplete)
+            self.assertEqual(len(fresh.source_topics()), 1)
+        directory.feed(b"")
+        self.assertTrue(directory.incomplete)

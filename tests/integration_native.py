@@ -207,7 +207,16 @@ async def main(work, path, file_path, known):
         )
         await request(19005)
         assert external.proxy is None
+        reader, writer = await asyncio.open_connection("127.0.0.1", 19005)
+        writer.write(
+            b"CONNECT 127.0.0.1:19000 HTTP/1.1\r\nHost: 127.0.0.1:19000\r\n\r\n"
+        )
+        await writer.drain()
+        assert b"200" in await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
         assert (await external.stop()).cleanup is Cleanup.CONFIRMED
+        assert await asyncio.wait_for(reader.read(), 3) == b""
+        writer.close()
+        await writer.wait_closed()
         external = None
         await request(19004)
         assert (await direct.stop()).cleanup is Cleanup.CONFIRMED
@@ -262,6 +271,32 @@ async def main(work, path, file_path, known):
         )
         assert result.commit == "committed" and target.read_bytes() == data, result
         await refused(upload(handle.path, replace(spec, expected_size=len(data) + 1)))
+        await refused(upload(handle.path, replace(spec, target_space=0)))
+        await refused(upload(handle.path, replace(spec, hardlink_confirmed=False)))
+        await refused(
+            download(
+                handle.path,
+                replace(spec, local_path=work / "large", expected_size=10**15),
+            )
+        )
+        three_pass = work / "remote-three-pass"
+        result = await upload(
+            handle.path,
+            replace(spec, target_path=str(three_pass), same_object_confirmed=False),
+        )
+        assert (
+            result.commit == "committed"
+            and result.verification == "verified"
+            and three_pass.read_bytes() == data
+        )
+
+        await refused(
+            upload(handle.path, replace(spec, target_path=str(work / "bad*name")))
+        )
+        await refused(upload(handle.path, replace(spec, stable_trusted=False)))
+        symlink = work / "link"
+        symlink.symlink_to(source)
+        await refused(upload(handle.path, replace(spec, local_path=symlink)))
     finally:
         assert (await release_management(handle)).cleanup is Cleanup.CONFIRMED
     print(

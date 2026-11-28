@@ -76,27 +76,42 @@ class Terminal:
                     ErrorCode.INVALID_SCOPE, "No foreground controlling TTY"
                 )
             settings = termios.tcgetattr(fd)
-            pid = os.posix_spawn(
-                argv[0],
-                argv,
-                os.environ if env is None else env,
-                setpgroup=0,
-                setsigmask=(),
-                setsigdef=(
-                    signal.SIGINT,
-                    signal.SIGQUIT,
-                    signal.SIGPIPE,
-                    signal.SIGTSTP,
-                    signal.SIGTTIN,
-                    signal.SIGTTOU,
-                ),
-            )
-            _foreground(fd, pid)
-            # A child that reads before handoff can receive SIGTTIN; resume it.
+            # The child cannot enter the native program until its group owns the TTY.
+            # Otherwise it can display a prompt before tcsetpgrp, losing an early Ctrl+C.
+            read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
             try:
-                os.killpg(pid, signal.SIGCONT)
-            except ProcessLookupError:
-                pass
+                actions = [(os.POSIX_SPAWN_DUP2, read_fd, 3)]
+                actions.extend(
+                    (os.POSIX_SPAWN_CLOSE, fd) for fd in (read_fd, write_fd) if fd != 3
+                )
+                command = (
+                    "/bin/sh",
+                    "-c",
+                    'IFS= read -r token <&3 && [ "$token" = ready ] || exit 125; exec 3<&-; exec "$@"',
+                    "nb-tty",
+                    *argv,
+                )
+                pid = os.posix_spawn(
+                    command[0],
+                    command,
+                    os.environ if env is None else env,
+                    file_actions=actions,
+                    setpgroup=0,
+                    setsigmask=(),
+                    setsigdef=(
+                        signal.SIGINT,
+                        signal.SIGQUIT,
+                        signal.SIGPIPE,
+                        signal.SIGTSTP,
+                        signal.SIGTTIN,
+                        signal.SIGTTOU,
+                    ),
+                )
+                _foreground(fd, pid)
+                os.write(write_fd, b"ready\n")
+            finally:
+                os.close(read_fd)
+                os.close(write_fd)
             resumed = False
             loop = asyncio.get_running_loop()
             while True:

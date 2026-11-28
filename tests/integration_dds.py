@@ -125,6 +125,30 @@ async def main():
                     assert stop.cleanup.value == "Confirmed" and not journal.records
                     if environment is not None:
                         assert not environment.exists()
+            spec = DdsSpec(policy, artifact, work, False, True, True, path, artifact)
+            prepared = await session.prepare(spec)
+            assert isinstance(prepared, PreparedOperation), prepared
+            result = await session.start(
+                prepared.request_id,
+                Confirmation(prepared.request_id, prepared.session_id, prepared.scope),
+            )
+            assert result.state == "Ready", result
+            # Fault injection only against the disposable lab's owned SSH control stream.
+            unit = session._units[result.unit_id]
+            unit.handle.remote.process.stdin.close()
+            deadline = asyncio.get_running_loop().time() + 25
+            while (
+                session.snapshot().units
+                and asyncio.get_running_loop().time() < deadline
+            ):
+                await asyncio.sleep(0.2)
+            assert not session.snapshot().units and not journal.records, (
+                session.snapshot()
+            )
+            print(
+                "BRIDGE EOF: remote lease, Local Router and risk records withdrawn",
+                flush=True,
+            )
             assert (await session.disconnect()).cleanup.value == "Confirmed"
 
 

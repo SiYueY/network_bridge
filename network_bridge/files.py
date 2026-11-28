@@ -252,10 +252,10 @@ async def upload(
             )
 
     error = None
-    with tempfile.TemporaryDirectory(
-        prefix=".nb-check-", dir=spec.local_path.parent
-    ) as temp:
-        check = Path(temp) / "check"
+    temp = Path(tempfile.mkdtemp(prefix=".nb-check-", dir=spec.local_path.parent))
+    native_pending = False
+    try:
+        check = temp / "check"
         try:
             result = await _batch(path, spec, "mkdir " + _arg(stage_dir), deadline)
             if result.timeout or result.returncode or result.truncated:
@@ -338,7 +338,8 @@ async def upload(
                     )
         except OperationError as exc:
             error = exc
-            if not owned:
+            native_pending = exc.code is ErrorCode.CLEANUP_PENDING
+            if not owned or native_pending:
                 cleanup = Cleanup.PENDING
         except OSError as exc:
             error = OperationError(ErrorCode.PATH_UNSAFE, str(exc))
@@ -350,7 +351,7 @@ async def upload(
             if not owned:
                 cleanup = Cleanup.PENDING
         finally:
-            if owned and commit != "unknown":
+            if owned and commit != "unknown" and cleanup is Cleanup.CONFIRMED:
                 try:
                     # The file may not exist if an earlier put failed; leave the directory
                     # pending rather than ignore an unverified removal.
@@ -369,14 +370,14 @@ async def upload(
                     cleanup = Cleanup.PENDING
             elif owned:
                 cleanup = Cleanup.PENDING
+    finally:
+        if not native_pending:
+            shutil.rmtree(temp)
     if error is not None:
-        return _failure(
-            error,
-            commit,
-            verification,
-            cleanup,
-            (stage_dir,) if cleanup is Cleanup.PENDING else (),
-        )
+        retained = (stage_dir,) if cleanup is Cleanup.PENDING else ()
+        if native_pending:
+            retained += (str(temp),)
+        return _failure(error, commit, verification, cleanup, retained)
     return OpResult(
         "Committed",
         cleanup=cleanup,
@@ -393,8 +394,10 @@ async def download(path: SshPath, spec: TransferSpec) -> OpResult:
     target = spec.local_path
     previous = _identity(target.lstat()) if target.exists() else None
     commit, verification = "not_committed", "not_verified"
-    with tempfile.TemporaryDirectory(prefix=".nb-download-", dir=target.parent) as temp:
-        stage, check = Path(temp) / "stage", Path(temp) / "check"
+    temp = Path(tempfile.mkdtemp(prefix=".nb-download-", dir=target.parent))
+    native_pending = False
+    try:
+        stage, check = temp / "stage", temp / "check"
         try:
             for file in (stage, check):
                 _check(
@@ -447,7 +450,15 @@ async def download(path: SshPath, spec: TransferSpec) -> OpResult:
                 Cleanup.CONFIRMED,
             )
         except OperationError as exc:
-            return _failure(exc, commit, verification, Cleanup.CONFIRMED)
+            native_pending = exc.code is ErrorCode.CLEANUP_PENDING
+            cleanup = Cleanup.PENDING if native_pending else Cleanup.CONFIRMED
+            return _failure(
+                exc,
+                commit,
+                verification,
+                cleanup,
+                (str(temp),) if native_pending else (),
+            )
         except asyncio.CancelledError:
             return _failure(
                 OperationError(ErrorCode.CANCELED, "Download canceled"),
@@ -455,4 +466,7 @@ async def download(path: SshPath, spec: TransferSpec) -> OpResult:
                 verification,
                 Cleanup.CONFIRMED,
             )
+    finally:
+        if not native_pending:
+            shutil.rmtree(temp)
     return OpResult("Committed", commit=commit, verification=verification)
