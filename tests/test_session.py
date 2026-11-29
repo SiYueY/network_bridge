@@ -4,7 +4,6 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from network_bridge.model import Cleanup, ErrorCode, Host, OpResult, Profile, Remote
@@ -100,9 +99,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             )
 
             class Owner:
-                child = SimpleNamespace(
-                    process=SimpleNamespace(returncode=None), output_failed=False
-                )
+                def is_alive(self):
+                    return True
+
                 calls = 0
 
                 async def stop(self):

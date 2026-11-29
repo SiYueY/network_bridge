@@ -153,6 +153,9 @@ class DirectAccess:
     journal: RiskJournal | None = None
     unit_id: str = ""
 
+    def is_alive(self) -> bool:
+        return not self.cleaned and self.child.is_alive()
+
     async def stop(self) -> OpResult:
         """Revoke the native Router before its AppImage wrapper when possible."""
         if self.cleaned:

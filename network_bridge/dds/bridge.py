@@ -17,7 +17,7 @@ from network_bridge.dds.access import (
     verify_artifact,
 )
 from network_bridge.dds.configuration import generate_configs
-from network_bridge.dds.discovery import Directory
+from network_bridge.dds.discovery import Directory, volatile_scope
 from network_bridge.model import Cleanup, DdsIntent, ErrorCode, OperationError, OpResult
 from network_bridge.network import (
     InterfaceAddress,
@@ -237,6 +237,14 @@ class BridgedAccess:
     def child(self) -> Child:
         return self.remote
 
+    def is_alive(self) -> bool:
+        return (
+            not self.cleaned
+            and not self.heartbeat.done()
+            and self.remote.is_alive()
+            and (self.local is None or self.local.is_alive())
+        )
+
     async def stop(self) -> OpResult:
         """Stop Local first, then revoke the remote lease and verify its directory."""
         if self.cleaned:
@@ -276,6 +284,23 @@ class BridgedAccess:
             self.journal.finish(self.unit_id, "remote_router")
         self.cleaned = True
         return OpResult("Stopped")
+
+
+def check_reclaim_scope(
+    handle: DirectAccess | BridgedAccess, policy: DdsIntent
+) -> None:
+    """Validate native discovery integrity and the confirmed volatile scope."""
+    allowed = frozenset((rule.name, rule.type) for rule in policy.allowlist)
+    valid = volatile_scope(handle.directory, allowed, frozenset({"lan", "local"}))
+    if isinstance(handle, BridgedAccess) and handle.local is not None:
+        valid = valid and volatile_scope(
+            handle.local.directory, allowed, frozenset({"local"})
+        )
+    if not valid:
+        raise OperationError(
+            ErrorCode.ECHO_INCOMPLETE,
+            "Reclaim stopped: observed QoS or discovery integrity violates the stable VOLATILE scope",
+        )
 
 
 async def start_bridged(

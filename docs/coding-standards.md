@@ -92,6 +92,13 @@ Do not add boilerplate comments or speculative abstractions.
   that task; canceling a waiter does not cancel resource cleanup. Transfer a
   prepared management handle before awaiting the next owner. A finite task
   publishes its final result only after its owned transport is retired.
+- A prepared request retains one owner across preparation, confirmation, startup
+  and retirement. Use the actual completion Task for finite work rather than a
+  parallel notification Future. Derive withdrawal state from its active task.
+- An SSH management handle owns only the private workspace it created; do not
+  infer directory ownership from an externally supplied ControlPath. Distinguish
+  retained in-memory owners from unknown historical risk. Discard a verified
+  local download stage locally; only upload-stage removal needs remote access.
 - Treat file publication, content verification and transport/stage cleanup as
   independent facts. Do not report a committed file as uncommitted when a
   cancellation or diagnostic failure occurs after its publication point.

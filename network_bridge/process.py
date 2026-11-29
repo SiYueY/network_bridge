@@ -29,6 +29,10 @@ class Child:
     drains: tuple[asyncio.Task[None], ...] = ()
     stop_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
+    def is_alive(self) -> bool:
+        """A running child with an intact output consumer."""
+        return self.process.returncode is None and not self.output_failed
+
 
 async def _drain(
     stream: asyncio.StreamReader,

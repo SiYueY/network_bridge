@@ -502,8 +502,8 @@ async def resume_cases(work, file_path):
                     result.cleanup is Cleanup.PENDING and len(journal.records) == 1
                 ), result
                 assert (
-                    session._resume.partial is not None
-                    and session._resume.partial.unit_id == result.unit_id
+                    session._resume is not None
+                    and session._resume[1].unit_id == result.unit_id
                 )
                 return result, matches[0]
             finally:

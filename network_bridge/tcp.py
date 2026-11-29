@@ -3,20 +3,16 @@
 import asyncio
 import logging
 import re
-import tempfile
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from ipaddress import IPv4Address
-from pathlib import Path
 
 from network_bridge.model import Cleanup, ErrorCode, OperationError, OpResult
-from network_bridge.process import Child, CommandResult, run, spawn
-from network_bridge.recovery import private_directory
+from network_bridge.process import Child, CommandResult, run
 from network_bridge.ssh import (
     SSH,
     ManagementHandle,
     SshPath,
     acquire_management,
-    build_argv,
     release_management,
     run_checked,
 )
@@ -40,23 +36,29 @@ class ForwardSpec:
 class Forward:
     """A dedicated native SSH forwarding owner; stop verifies listener withdrawal."""
 
-    child: Child
-    path: SshPath
-    master: SshPath
-    work: Path
+    management: ManagementHandle
     spec: ForwardSpec
     cleaned: bool = False
-    native_control: bool = False
-    listener_requested: bool = True
+    listener_requested: bool = False
     listener_released: bool = False
+
+    @property
+    def child(self) -> Child:
+        return self.management.child
+
+    @property
+    def master(self) -> SshPath:
+        return self.management.path
+
+    def is_alive(self) -> bool:
+        return not self.cleaned and self.management.is_alive()
 
     async def stop(self) -> OpResult:
         """Close the entire transport, not just its listener."""
         if self.cleaned:
             return OpResult("Stopped")
         if (
-            self.native_control
-            and self.spec.direction == "reverse"
+            self.spec.direction == "reverse"
             and self.listener_requested
             and not self.listener_released
             and self.child.process.returncode is None
@@ -70,21 +72,18 @@ class Forward:
                 logger.warning(
                     "Reverse listener withdrawal unverified: %s", type(exc).__name__
                 )
-        result = await release_management(ManagementHandle(self.master, self.child))
+        result = await release_management(self.management)
         if result.cleanup is not Cleanup.CONFIRMED:
             return result
         try:
             if self.listener_requested:
-                if self.native_control and self.spec.direction == "reverse":
+                if self.spec.direction == "reverse":
                     if not self.listener_released:
                         return _pending("Remote listener removal not verified")
-                elif await _listening(self.path, self.spec):
+                elif await _listening(self.master, self.spec):
                     return _pending("Listener still present")
-            if self.master.control.exists() or self.master.control.is_symlink():
-                return _pending("Control socket still present")
-            self.work.rmdir()
         except (OSError, OperationError):
-            return _pending("Listener or private directory removal not verified")
+            return _pending("Listener withdrawal not verified")
         self.cleaned = True
         return result
 
@@ -164,32 +163,12 @@ async def _forward_control(
     )
 
 
-async def _interactive_forward(
-    path: SshPath, spec: ForwardSpec, terminal: Terminal
+async def _open_forward(
+    path: SshPath, spec: ForwardSpec, terminal: Terminal | None
 ) -> Forward:
-    """Authenticate the dedicated transport first, then request its native forwarding."""
-    private_directory(path.config.parent)
-    work = Path(tempfile.mkdtemp(prefix="f-", dir=path.config.parent))
-    try:
-        management = await acquire_management(
-            replace(path, control=work / "ctl"), terminal
-        )
-    except OperationError as exc:
-        if exc.code is not ErrorCode.CLEANUP_PENDING:
-            work.rmdir()
-        raise
-    except BaseException:
-        work.rmdir()
-        raise
-    handle = Forward(
-        management.child,
-        path,
-        management.path,
-        work,
-        spec,
-        native_control=True,
-        listener_requested=False,
-    )
+    """Authenticate one dedicated transport, then request its native forwarding."""
+    management = await acquire_management(path, terminal)
+    handle = Forward(management, spec)
     try:
         if await _listening(handle.master, spec):
             raise OperationError(
@@ -244,82 +223,9 @@ async def start_forward(
     path: SshPath, spec: ForwardSpec, terminal: Terminal | None = None
 ) -> Forward:
     """Open a dedicated transport for an explicitly authorized forward."""
-    address = validate_forward(spec)
+    validate_forward(spec)
     if path.control is not None:
         raise OperationError(
             ErrorCode.INVALID_SCOPE, "Forward requires independent transport"
         )
-    if terminal is not None:
-        return await _interactive_forward(path, spec, terminal)
-    if await _listening(path, spec):
-        raise OperationError(ErrorCode.PORT_IN_USE, "Forward listener already exists")
-    private_directory(path.config.parent)
-    work = Path(tempfile.mkdtemp(prefix="f-", dir=path.config.parent))
-    control = work / "ctl"
-    if len(str(control).encode()) >= 100:
-        work.rmdir()
-        raise OperationError(ErrorCode.PATH_UNSAFE, "ControlPath too long")
-    master = replace(path, control=control)
-    option = "-L" if spec.direction == "local" else "-R"
-    mapping = f"127.0.0.1:{spec.listen_port}:{address}:{spec.destination_port}"
-    try:
-        child = await spawn(
-            build_argv(path, "forward")
-            + (
-                "-M",
-                "-S",
-                str(control),
-                "-N",
-                "-T",
-                "-o",
-                "ExitOnForwardFailure=yes",
-                option,
-                mapping,
-                path.alias,
-            ),
-            parent_death=True,
-        )
-    except BaseException:
-        work.rmdir()
-        raise
-    handle = Forward(child, path, master, work, spec)
-    loop = asyncio.get_running_loop()
-    try:
-        end = loop.time() + 10
-        while loop.time() < end and child.process.returncode is None:
-            if control.is_socket():
-                result = await run(
-                    (
-                        SSH,
-                        "-F",
-                        str(path.config),
-                        "-S",
-                        str(control),
-                        "-O",
-                        "check",
-                        path.alias,
-                    ),
-                    min(end, loop.time() + 2),
-                )
-                expected = f"pid={child.process.pid}".encode()
-                if (
-                    result.returncode == 0
-                    and not result.timeout
-                    and not result.truncated
-                    and expected in result.stderr
-                    and await _listening(
-                        master,
-                        spec,
-                        child.process.pid if spec.direction == "local" else None,
-                    )
-                ):
-                    return handle
-            await asyncio.sleep(0.05)
-        raise OperationError(ErrorCode.START_FAILED, "Forward not established")
-    except BaseException:
-        result = await handle.stop()
-        if result.cleanup is not Cleanup.CONFIRMED:
-            raise OperationError(
-                ErrorCode.CLEANUP_PENDING, "Forward cleanup unknown"
-            ) from None
-        raise
+    return await _open_forward(path, spec, terminal)

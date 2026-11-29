@@ -42,6 +42,9 @@ class InternetAccess:
     def uri(self) -> str:
         return f"http://127.0.0.1:{self.reverse.spec.listen_port}"
 
+    def is_alive(self) -> bool:
+        return self.reverse.is_alive() and (self.proxy is None or self.proxy.is_alive())
+
     async def stop(self) -> OpResult:
         """Stop incoming access first, then only the proxy we created."""
         try:

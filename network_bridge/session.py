@@ -4,8 +4,7 @@ import asyncio
 import logging
 import os
 import platform
-import tempfile
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,13 +12,15 @@ from network_bridge.config import validate, validate_dds
 from network_bridge.dds.access import DirectAccess, start_direct, verify_artifact
 from network_bridge.dds.bridge import (
     BridgedAccess,
+    check_reclaim_scope,
     inspect_bridge_artifact,
     inspect_dds_path,
     start_bridged,
 )
-from network_bridge.dds.discovery import DiscoveryEvent, volatile_scope
+from network_bridge.dds.discovery import DiscoveryEvent
 from network_bridge.dds.environment import child_environment, write_environment
 from network_bridge.files import (
+    PartialTransfer,
     ResumeSlot,
     TransferSpec,
     discard_managed_partial,
@@ -45,17 +46,16 @@ from network_bridge.model import (
     UnitState,
 )
 from network_bridge.network import route_to
-from network_bridge.recovery import RiskJournal, private_directory
+from network_bridge.recovery import RiskJournal
 from network_bridge.shell import open_local, open_remote
 from network_bridge.ssh import (
+    ManagementCleanupError,
     ManagementHandle,
     SshPath,
     acquire_management,
     release_management,
-    remove_management_work,
     resolve_address,
     ssh_identity_facts,
-    write_config,
 )
 from network_bridge.tcp import Forward, ForwardSpec, start_forward, validate_forward
 from network_bridge.terminal import Terminal
@@ -189,19 +189,23 @@ class SessionSnapshot:
 class _Request:
     """One prepared confirmation owns only its temporary management transport."""
 
-    prepared: PreparedOperation
-    expiry: asyncio.TimerHandle
-    canceled: asyncio.Event = field(default_factory=asyncio.Event)
+    request_id: str
+    session_id: str
+    spec: OperationSpec
+    prepared: PreparedOperation | None = None
+    expiry: asyncio.TimerHandle | None = None
+    canceled: bool = False
+    task: asyncio.Task[PreparedOperation | OpResult] | None = None
     management: ManagementHandle | None = None
-    management_work: Path | None = None
-    actual_path: SshPath | None = None
 
-    def take_management(self) -> tuple[ManagementHandle | None, Path | None]:
+    @property
+    def actual_path(self) -> SshPath | None:
+        return self.management.remote_path if self.management else None
+
+    def take_management(self) -> ManagementHandle | None:
         """Transfer the entry exactly once, before awaiting the new owner."""
-        management, work = self.management, self.management_work
-        self.management = None
-        self.management_work = None
-        return management, work
+        management, self.management = self.management, None
+        return management
 
 
 @dataclass
@@ -211,13 +215,15 @@ class _Unit:
     kind: str
     handle: DirectAccess | BridgedAccess | Forward | InternetAccess
     management: ManagementHandle | None = None
-    management_work: Path | None = None
     spec: OperationSpec | None = None
     monitor: asyncio.Task[None] | None = None
     withdrawal: asyncio.Task[OpResult] | None = None
-    stopping: bool = False
     native_stopped: bool = False
     path_facts: tuple[str, ...] = ()
+
+    @property
+    def stopping(self) -> bool:
+        return self.withdrawal is not None and not self.withdrawal.done()
 
 
 @dataclass
@@ -227,9 +233,8 @@ class _ActiveTask:
     request_id: str
     spec: TaskSpec
     task: asyncio.Task[OpResult]
-    completion: asyncio.Future[OpResult]
+    completion: asyncio.Task[OpResult]
     cancel_requested: bool = False
-    finalizer: asyncio.Task[OpResult] | None = None
 
     def cancel(self) -> None:
         if not self.cancel_requested and not self.task.done():
@@ -257,22 +262,40 @@ class Session:
         self._profile: Profile | None = None
         self._lock = asyncio.Lock()
         self._request: _Request | None = None
-        self._retiring: asyncio.Task[OpResult] | None = None
-        self._starting: asyncio.Future[None] | None = None
-        self._active_request: _Request | None = None
-        self._startup_task: asyncio.Task[OpResult] | None = None
-        self._preparing_id: str | None = None
-        self._prepare_canceled = False
-        self._preparation_task: asyncio.Task[PreparedOperation | OpResult] | None = None
         self._units: dict[str, _Unit] = {}
-        self._pending: list[OpResult] = []
-        self._stopping = False
+        self._risks: list[OpResult] = []
+        self._pending_entries: dict[str, ManagementHandle] = {}
         self._disconnect_task: asyncio.Task[OpResult] | None = None
         self._terminal = Terminal()
         self._tasks: dict[str, _ActiveTask] = {}
         self._last_failure: OpResult | None = None
-        self._resume = ResumeSlot()
-        self._resume_request: ManagedFileRequest | None = None
+        self._resume: tuple[ManagedFileRequest, PartialTransfer] | None = None
+
+    @property
+    def _pending(self) -> list[OpResult]:
+        """Unknown evidence and concrete retained SSH owners are distinct facts."""
+        return self._risks + [
+            replace(
+                _failure(
+                    ErrorCode.CLEANUP_PENDING,
+                    "SSH entry cleanup unverified",
+                    self._id,
+                    key,
+                    unit=key.split(":", 1)[0] if ":" in key else None,
+                    cleanup=Cleanup.PENDING,
+                ),
+                retained_artifacts=(str(owner.work),) if owner.work is not None else (),
+            )
+            for key, owner in self._pending_entries.items()
+        ]
+
+    @property
+    def _stopping(self) -> bool:
+        return self._disconnect_task is not None and not self._disconnect_task.done()
+
+    @property
+    def _request_busy(self) -> bool:
+        return self._request is not None and self._request.task is not None
 
     async def select(self, profile: Profile) -> OpResult:
         """Select validated intent without replacing live resource identities."""
@@ -281,7 +304,7 @@ class Session:
         except OperationError as exc:
             return _failure(exc.code, str(exc), self._id)
         async with self._lock:
-            if self._starting or self._retiring or self._stopping or self._pending:
+            if self._request_busy or self._stopping or self._pending:
                 return _failure(
                     ErrorCode.BUSY, "Stop or verify existing resources first", self._id
                 )
@@ -310,64 +333,62 @@ class Session:
 
     async def _release_preparation(
         self,
-        management: ManagementHandle | None,
-        work: Path,
+        management: ManagementHandle,
         session: str,
         request: str,
-        *,
-        record: bool = True,
     ) -> OpResult:
-        cleanup = Cleanup.CONFIRMED
+        """Retain a concrete failed entry for a later Disconnect retry."""
         try:
-            if management is not None:
-                cleanup = (await release_management(management)).cleanup
-            if cleanup is Cleanup.CONFIRMED:
-                remove_management_work(work)
+            result = await release_management(management)
         except Exception as exc:
             logger.error(
-                "Prepared transport cleanup failed request=%s error=%s",
+                "SSH entry cleanup failed request=%s error=%s",
                 request,
                 type(exc).__name__,
             )
-            cleanup = Cleanup.PENDING
-        if cleanup is not Cleanup.CONFIRMED:
-            result = replace(
-                _failure(
-                    ErrorCode.CLEANUP_PENDING,
-                    "Prepared SSH transport cleanup unverified",
-                    session,
-                    request,
-                    cleanup=Cleanup.PENDING,
-                ),
-                retained_artifacts=(str(work),),
+            result = _failure(
+                ErrorCode.CLEANUP_PENDING,
+                "SSH entry cleanup unverified",
+                cleanup=Cleanup.PENDING,
             )
-            if record:
-                self._pending.append(result)
-            return result
-        return OpResult("Canceled", request, session)
+        result = replace(result, session_id=session, request_id=request)
+        if result.cleanup is Cleanup.CONFIRMED:
+            self._pending_entries.pop(request, None)
+        else:
+            self._pending_entries[request] = management
+        return result
 
     def _clear_request(self) -> None:
-        if self._request:
-            request = self._request
-            request.canceled.set()
+        request = self._request
+        if request is None:
+            return
+        request.canceled = True
+        if request.expiry is not None:
             request.expiry.cancel()
-            self._request = None
-            if request.management_work is not None:
-                task = asyncio.create_task(
-                    self._release_preparation(
-                        request.management,
-                        request.management_work,
-                        request.prepared.session_id,
-                        request.prepared.request_id,
-                    )
+        if request.task is None:
+            if request.management is None:
+                self._request = None
+            else:
+                request.task = asyncio.create_task(self._retire_request(request))
+
+    async def _retire_request(self, request: _Request) -> OpResult:
+        result = OpResult("Canceled", request.request_id, request.session_id)
+        try:
+            if request.management is not None:
+                result = await self._release_preparation(
+                    request.management,
+                    request.session_id,
+                    request.request_id,
                 )
-                self._retiring = task
-
-                def retired(done: asyncio.Task[OpResult]) -> None:
-                    if self._retiring is done:
-                        self._retiring = None
-
-                task.add_done_callback(retired)
+            return (
+                replace(result, state="Canceled")
+                if result.cleanup is Cleanup.CONFIRMED
+                else result
+            )
+        finally:
+            async with self._lock:
+                if self._request is request:
+                    self._request = None
 
     async def _ssh_facts(self, path: SshPath, target: str) -> tuple[str, ...]:
         if self._profile is None:
@@ -550,12 +571,11 @@ class Session:
         return facts
 
     def _resuming(self, spec: OperationSpec) -> bool:
-        partial = self._resume.partial
         return (
-            partial is not None
-            and spec == self._resume_request
+            self._resume is not None
+            and spec == self._resume[0]
             and len(self._pending) == 1
-            and self._pending[0].unit_id == partial.unit_id
+            and self._pending[0].unit_id == self._resume[1].unit_id
         )
 
     async def _entry_candidate(
@@ -592,8 +612,6 @@ class Session:
             if (
                 self._profile is None
                 or self._stopping
-                or self._starting
-                or self._retiring
                 or self._request
                 or (self._pending and not self._resuming(spec))
             ):
@@ -602,42 +620,27 @@ class Session:
                     "Select a profile and finish the current request",
                     self._id,
                 )
-            session = self._id
-            # Reserve the only mutation while awaiting actual facts.
-            request = uuid4().hex
-            logger.info(
-                "Preparing operation session=%s request=%s kind=%s",
-                session,
-                request,
-                type(spec).__name__,
-            )
-            self._preparing_id = request
-            self._prepare_canceled = False
-            owner = asyncio.get_running_loop().create_future()
-            self._starting = owner
-            task = asyncio.create_task(
-                self._prepare_reserved(spec, session, request, owner)
-            )
-            self._preparation_task = task
+            request = _Request(uuid4().hex, self._id, spec)
+            self._request = request
+            task = asyncio.create_task(self._prepare_reserved(request))
+            request.task = task
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            if self._preparing_id == request:
-                self._prepare_canceled = True
-            await asyncio.shield(task)
-            await self.cancel(request)
+            request.canceled = True
+            await self.cancel(request.request_id)
             raise
 
-    async def _prepare_reserved(
-        self,
-        spec: OperationSpec,
-        session: str,
-        request: str,
-        owner: asyncio.Future[None],
-    ) -> PreparedOperation | OpResult:
-        """Only the reserved preparation may publish or retire its entry."""
+    async def _prepare_reserved(self, owner: _Request) -> PreparedOperation | OpResult:
+        """Publish or retire this single reserved request."""
+        spec, session, request = owner.spec, owner.session_id, owner.request_id
+        logger.info(
+            "Preparing operation session=%s request=%s kind=%s",
+            session,
+            request,
+            type(spec).__name__,
+        )
         management = None
-        work = None
         actual_path = None
         result = None
         try:
@@ -651,27 +654,25 @@ class Session:
             actual = spec
             entry = await self._preparation_entry(spec)
             if entry is not None:
-                private_directory(entry.config.parent)
-                work = Path(tempfile.mkdtemp(prefix="m-", dir=entry.config.parent))
                 management = await acquire_management(
-                    replace(entry, control=work / "ctl"),
+                    entry,
                     self._terminal if spec.interactive_auth else None,
+                    remote=None if isinstance(spec, DdsSpec) else spec.path,
                 )
                 if isinstance(spec, DdsSpec):
                     actual = replace(spec, bridge_path=management.path)
                 else:
-                    actual_path = write_config(
-                        work / "remote.conf",
-                        spec.path.alias,
-                        spec.path.host,
-                        spec.path.address,
-                        spec.path.known_hosts,
-                        management.path,
-                    )
+                    actual_path = management.remote_path
             facts = await self._facts(actual, actual_path)
             prepared = PreparedOperation(request, session, EffectiveScope(spec, facts))
             async with self._lock:
-                if self._id != session or self._stopping or self._prepare_canceled:
+                if (
+                    self._id != session
+                    or self._stopping
+                    or owner.canceled
+                    or self._pending
+                    and not self._resuming(spec)
+                ):
                     result = _failure(
                         ErrorCode.CANCELED, "Context changed", session, request
                     )
@@ -679,15 +680,11 @@ class Session:
                     expiry = asyncio.get_running_loop().call_later(
                         120, self._expire, request
                     )
-                    self._request = _Request(
-                        prepared,
-                        expiry,
-                        management=management,
-                        management_work=work,
-                        actual_path=actual_path,
-                    )
+                    owner.prepared = prepared
+                    owner.expiry = expiry
+                    owner.management = management
+                    owner.task = None
                     management = None
-                    work = None
                     result = prepared
         except OperationError as exc:
             result = _failure(
@@ -699,14 +696,10 @@ class Session:
                 if exc.code is ErrorCode.CLEANUP_PENDING
                 else Cleanup.CONFIRMED,
             )
-            if (
-                result.cleanup is Cleanup.PENDING
-                and management is None
-                and work is not None
-            ):
-                result = replace(result, retained_artifacts=(str(work),))
-                self._pending.append(result)
-                work = None
+            if isinstance(exc, ManagementCleanupError):
+                management = exc.handle
+            elif result.cleanup is Cleanup.PENDING:
+                self._risks.append(result)
         except OSError as exc:
             result = _failure(ErrorCode.PATH_UNSAFE, str(exc), session, request)
         except Exception as exc:
@@ -718,29 +711,22 @@ class Session:
                 "Unexpected preparation failure",
                 session,
                 request,
-                cleanup=Cleanup.PENDING if work is not None else Cleanup.CONFIRMED,
+                cleanup=Cleanup.PENDING,
             )
-            if work is not None and management is None:
-                result = replace(result, retained_artifacts=(str(work),))
-                self._pending.append(result)
-                work = None
+            if management is None:
+                self._risks.append(result)
         finally:
             try:
-                if work is not None:
+                if management is not None:
                     released = await self._release_preparation(
-                        management, work, session, request
+                        management, session, request
                     )
                     if released.cleanup is not Cleanup.CONFIRMED:
                         result = released
             finally:
                 async with self._lock:
-                    if self._starting is owner:
-                        self._starting = None
-                        self._preparing_id = None
-                        self._prepare_canceled = False
-                        self._preparation_task = None
-                    if not owner.done():
-                        owner.set_result(None)
+                    if self._request is owner and owner.prepared is None:
+                        self._request = None
         if isinstance(result, OpResult):
             logger.warning(
                 "Preparation failed request=%s code=%s cleanup=%s",
@@ -779,7 +765,7 @@ class Session:
         return None
 
     def _expire(self, request_id: str) -> None:
-        if self._request and self._request.prepared.request_id == request_id:
+        if self._request and self._request.request_id == request_id:
             self._clear_request()
 
     def _local_dds(self, unit_id: str) -> tuple[DirectAccess, DdsIntent]:
@@ -817,7 +803,9 @@ class Session:
         write_environment(local.work, policy.loopback_domain, runtime_profile)
         return local.work / "env.sh"
 
-    async def _execute_task(self, spec: TaskSpec, unit_id: str) -> OpResult:
+    async def _execute_task(
+        self, spec: TaskSpec, unit_id: str, slot: ResumeSlot | None = None
+    ) -> OpResult:
         try:
             if isinstance(spec, RemoteShellRequest):
                 port = None
@@ -857,22 +845,22 @@ class Session:
                         ErrorCode.INVALID_SCOPE,
                         "Managed task needs its own transport and journal",
                     )
-                result, transport_cleanup = await run_managed_transfer(
+                result, transport_cleanup, retained = await run_managed_transfer(
                     spec.path,
                     spec.transfer,
                     spec.direction,
                     journal=self._journal,
                     unit_id=unit_id,
-                    resume_slot=self._resume if spec.transfer.resume else None,
+                    resume_slot=slot,
                     terminal=self._terminal if spec.interactive_auth else None,
                 )
-                if spec.transfer.resume:
-                    self._resume_request = (
-                        spec
-                        if transport_cleanup is Cleanup.CONFIRMED
-                        and self._resume.partial is not None
-                        else None
-                    )
+                for index, owner in enumerate(retained):
+                    self._pending_entries[f"{unit_id}:file:{index}"] = owner
+                if transport_cleanup is not Cleanup.CONFIRMED:
+                    if slot is not None:
+                        slot.partial = None
+                    if not retained:
+                        result = replace(result, cleanup=Cleanup.PENDING)
                 return result
             if status == 0:
                 return OpResult(
@@ -888,11 +876,8 @@ class Session:
                 if exc.code is ErrorCode.CLEANUP_PENDING
                 else Cleanup.CONFIRMED
             )
-            if (
-                isinstance(spec, ManagedFileRequest)
-                and cleanup is not Cleanup.CONFIRMED
-            ):
-                self._resume_request = None
+            if slot is not None and cleanup is not Cleanup.CONFIRMED:
+                slot.partial = None
             return _failure(exc.code, str(exc), cleanup=cleanup)
 
     async def _run_task(
@@ -901,7 +886,7 @@ class Session:
         prepared = request.prepared
         async with self._lock:
             if (
-                request.canceled.is_set()
+                request.canceled
                 or self._stopping
                 or self._id != prepared.session_id
                 or (self._pending and not self._resuming(spec))
@@ -928,36 +913,25 @@ class Session:
                 if request.actual_path is not None
                 else spec
             )
-            task = asyncio.create_task(self._execute_task(actual_spec, unit_id))
-            self._tasks[unit_id] = _ActiveTask(
-                prepared.request_id,
-                spec,
-                task,
-                asyncio.get_running_loop().create_future(),
+            slot = None
+            if isinstance(spec, ManagedFileRequest) and spec.transfer.resume:
+                slot = ResumeSlot(self._resume[1] if self._resume is not None else None)
+                self._resume = None
+            task = asyncio.create_task(self._execute_task(actual_spec, unit_id, slot))
+            active = _ActiveTask(
+                prepared.request_id, spec, task, asyncio.current_task()
             )
-            active = self._tasks[unit_id]
-            if self._starting is not None:
-                self._starting.set_result(None)
-            self._starting = None
-            self._active_request = None
-        owned_request = replace(request)
-        request.take_management()
-        active.finalizer = asyncio.create_task(
-            self._finish_task(spec, actual_spec, owned_request, unit_id, active)
-        )
-        try:
-            return await asyncio.shield(active.finalizer)
-        except asyncio.CancelledError:
-            active.cancel()
-            return await asyncio.shield(active.finalizer)
+            self._tasks[unit_id] = active
+            self._request = None
+        return await self._finish_task(spec, request, unit_id, active, slot)
 
     async def _finish_task(
         self,
         spec: TaskSpec,
-        actual_spec: TaskSpec,
         request: _Request,
         unit_id: str,
         active: _ActiveTask,
+        slot: ResumeSlot | None,
     ) -> OpResult:
         """Complete and publish once, independently of canceled UI waiters."""
         prepared = request.prepared
@@ -974,13 +948,31 @@ class Session:
                 "Unexpected native task failure",
                 cleanup=Cleanup.PENDING,
             )
-        if request.management_work is not None:
+            if slot is not None:
+                slot.partial = None
+        # The slot is task-local. A failed preflight may leave the old stage
+        # untouched, so preserve its evidence independently of this attempt.
+        if slot is not None and slot.partial is not None:
+            result = replace(
+                result,
+                cleanup=Cleanup.PENDING,
+                retained_artifacts=tuple(
+                    dict.fromkeys((*result.retained_artifacts, slot.partial.stage_dir))
+                ),
+            )
+        result = replace(
+            result,
+            request_id=prepared.request_id,
+            session_id=prepared.session_id,
+            unit_id=unit_id,
+        )
+        self._set_pending(unit_id, result)
+        management = request.take_management()
+        if management is not None:
             released = await self._release_preparation(
-                request.management,
-                request.management_work,
+                management,
                 prepared.session_id,
                 prepared.request_id,
-                record=False,
             )
             if released.cleanup is not Cleanup.CONFIRMED:
                 result = replace(
@@ -989,24 +981,18 @@ class Session:
                     retained_artifacts=result.retained_artifacts
                     + released.retained_artifacts,
                 )
-                self._resume_request = None
-        if isinstance(spec, ManagedFileRequest) and self._resume_request == actual_spec:
-            self._resume_request = spec
-        result = replace(
-            result,
-            request_id=prepared.request_id,
-            session_id=prepared.session_id,
-            unit_id=unit_id,
-        )
+                if slot is not None:
+                    slot.partial = None
         async with self._lock:
             if (
-                not isinstance(spec, ManagedFileRequest)
-                or self._resume.partial is None
-                or result.cleanup is not Cleanup.CONFIRMED
+                isinstance(spec, ManagedFileRequest)
+                and slot is not None
+                and slot.partial is not None
             ):
-                self._set_pending(unit_id, result)
+                self._resume = (spec, slot.partial)
+            if any(key.startswith(unit_id + ":file:") for key in self._pending_entries):
+                result = replace(result, cleanup=Cleanup.PENDING)
             self._tasks.pop(unit_id, None)
-            active.completion.set_result(result)
         return result
 
     async def start(self, request_id: str, confirmation: Confirmation) -> OpResult:
@@ -1015,9 +1001,10 @@ class Session:
             request = self._request
             if (
                 request is None
-                or request.canceled.is_set()
+                or request.canceled
                 or self._stopping
-                or self._starting
+                or request.task is not None
+                or request.prepared is None
                 or confirmation
                 != Confirmation(
                     request.prepared.request_id,
@@ -1033,30 +1020,25 @@ class Session:
                     request_id,
                 )
             request.expiry.cancel()
-            self._request = None
-            owner = asyncio.get_running_loop().create_future()
-            self._starting = owner
-            self._active_request = request
-            task = asyncio.create_task(self._start_reserved(request, owner))
-            self._startup_task = task
+            request.expiry = None  # Confirmation consumed; not a prepared retirement.
+            task = asyncio.create_task(self._start_reserved(request))
+            request.task = task
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
-            request.canceled.set()
+            request.canceled = True
             await self.cancel(request_id)
             result = await asyncio.shield(task)
             if result.state == "Ready" and result.unit_id is not None:
                 await self.stop(result.unit_id)
             raise
 
-    async def _start_reserved(
-        self, request: _Request, owner: asyncio.Future[None]
-    ) -> OpResult:
+    async def _start_reserved(self, request: _Request) -> OpResult:
         """Own startup through either publication or complete rollback."""
         prepared = request.prepared
         request_id = prepared.request_id
         spec = prepared.scope.spec
-        unit_id = self._resume.partial.unit_id if self._resuming(spec) else uuid4().hex
+        unit_id = self._resume[1].unit_id if self._resuming(spec) else uuid4().hex
         kind = (
             "dds"
             if isinstance(spec, DdsSpec)
@@ -1073,16 +1055,13 @@ class Session:
                 if isinstance(spec, DdsSpec) and management is not None
                 else spec
             )
-            if (
-                management is not None
-                and management.child.process.returncode is not None
-            ):
+            if management is not None and not management.is_alive():
                 raise OperationError(ErrorCode.AUTH_FAILED, "Prepared SSH entry exited")
             if await self._facts(actual, request.actual_path) != prepared.scope.facts:
                 raise OperationError(
                     ErrorCode.PATH_UNKNOWN, "Effective scope changed; prepare again"
                 )
-            if request.canceled.is_set() or self._stopping:
+            if request.canceled or self._stopping:
                 raise OperationError(ErrorCode.CANCELED, "Request canceled")
             if self._pending and not self._resuming(spec):
                 raise OperationError(
@@ -1098,6 +1077,9 @@ class Session:
                 ),
             ):
                 outcome = await self._run_task(spec, request, unit_id)
+                if self._request is not request:
+                    result, outcome = outcome, None
+                    return result
             else:
                 if isinstance(spec, DdsSpec):
                     handle = await self._start_dds_unit(spec, request, unit_id)
@@ -1116,15 +1098,13 @@ class Session:
                 )
                 async with self._lock:
                     if (
-                        not request.canceled.is_set()
+                        not request.canceled
                         and not self._stopping
                         and self._id == prepared.session_id
                         and not self._pending
                     ):
-                        management, work = request.take_management()
-                        self._units[unit_id] = _Unit(
-                            kind, handle, management, work, spec
-                        )
+                        management = request.take_management()
+                        self._units[unit_id] = _Unit(kind, handle, management, spec)
                         self._units[unit_id].path_facts = path_facts
                         self._units[unit_id].monitor = asyncio.create_task(
                             self._monitor(unit_id)
@@ -1141,6 +1121,8 @@ class Session:
                     ErrorCode.CANCELED, "Startup request no longer current"
                 )
         except OperationError as exc:
+            if isinstance(exc, ManagementCleanupError):
+                self._pending_entries[request_id] = exc.handle
             outcome = _failure(
                 exc.code,
                 str(exc),
@@ -1149,6 +1131,7 @@ class Session:
                 unit_id,
                 Cleanup.PENDING
                 if exc.code is ErrorCode.CLEANUP_PENDING
+                and not isinstance(exc, ManagementCleanupError)
                 else Cleanup.CONFIRMED,
             )
         except asyncio.CancelledError:
@@ -1178,13 +1161,12 @@ class Session:
                     and unit_id not in self._units
                     and outcome is not None
                 ):
-                    management, work = request.take_management()
+                    management = request.take_management()
                     rollback = await self._rollback_unit(
                         unit_id,
                         kind,
                         handle,
                         management,
-                        work,
                         spec,
                     )
                     if rollback.cleanup is not Cleanup.CONFIRMED:
@@ -1196,13 +1178,14 @@ class Session:
                         )
                     elif outcome.error_code is ErrorCode.INTERNAL_ERROR:
                         outcome = replace(outcome, cleanup=Cleanup.CONFIRMED)
-                if unit_id not in self._units and request.management_work is not None:
+                if outcome is not None and outcome.cleanup is not Cleanup.CONFIRMED:
+                    if not any(p.unit_id == unit_id for p in self._risks):
+                        self._risks.append(replace(outcome, unit_id=unit_id))
+                if unit_id not in self._units and request.management is not None:
                     released = await self._release_preparation(
-                        request.management,
-                        request.management_work,
+                        request.take_management(),
                         prepared.session_id,
                         request_id,
-                        record=outcome is None,
                     )
                     if (
                         released.cleanup is not Cleanup.CONFIRMED
@@ -1214,23 +1197,13 @@ class Session:
                             retained_artifacts=outcome.retained_artifacts
                             + released.retained_artifacts,
                         )
-                if (
-                    unit_id not in self._tasks
-                    and outcome is not None
-                    and outcome.cleanup is not Cleanup.CONFIRMED
-                ):
-                    if not any(p.unit_id == unit_id for p in self._pending):
-                        self._pending.append(replace(outcome, unit_id=unit_id))
             finally:
                 # Never strand a waiter if a cleanup operation itself raises.
                 async with self._lock:
-                    if self._startup_task is asyncio.current_task():
-                        self._startup_task = None
-                    if self._starting is owner:
-                        self._starting = None
-                        self._active_request = None
-                    if not owner.done():
-                        owner.set_result(None)
+                    if self._request is request:
+                        self._request = None
+        if outcome is not None and request_id in self._pending_entries:
+            outcome = replace(outcome, cleanup=Cleanup.PENDING)
         if outcome is None:
             raise RuntimeError("Operation produced no result")
         logger.log(
@@ -1264,7 +1237,7 @@ class Session:
                 raise OperationError(
                     ErrorCode.CLEANUP_PENDING, "Previous DDS unit not stopped"
                 )
-        if request.canceled.is_set() or self._stopping:
+        if request.canceled or self._stopping:
             raise OperationError(ErrorCode.CANCELED, "DDS request canceled")
         management = request.management
         actual = replace(spec, bridge_path=management.path) if management else spec
@@ -1275,7 +1248,7 @@ class Session:
             raise OperationError(
                 ErrorCode.PATH_UNKNOWN, "DDS scope changed during replacement"
             )
-        if request.canceled.is_set() or self._stopping:
+        if request.canceled or self._stopping:
             raise OperationError(ErrorCode.CANCELED, "DDS request canceled")
         options = dict(
             preview=spec.preview,
@@ -1322,7 +1295,6 @@ class Session:
         kind: str,
         handle: DirectAccess | BridgedAccess | Forward | InternetAccess,
         management: ManagementHandle | None,
-        work: Path | None,
         spec: OperationSpec,
     ) -> OpResult:
         """Retain the concrete owner and its transport if withdrawal cannot be proved."""
@@ -1333,171 +1305,91 @@ class Session:
             unit=unit_id,
             cleanup=Cleanup.PENDING,
         )
-        self._units[unit_id] = _Unit(
-            kind, handle, management, work, spec, stopping=True
-        )
-        self._pending.append(pending)
+        self._units[unit_id] = _Unit(kind, handle, management, spec)
+        self._risks.append(pending)
         return await self.stop(unit_id)
 
     @staticmethod
-    async def _stop_owner(
-        handle: DirectAccess | BridgedAccess | Forward | InternetAccess,
-    ) -> OpResult:
-        """Translate unexpected owner failures without losing recovery state."""
-        try:
-            return await handle.stop()
-        except Exception as exc:
-            logger.error("Native resource cleanup failed: %s", type(exc).__name__)
-            return _failure(
-                ErrorCode.CLEANUP_PENDING,
-                "Native resource cleanup failed",
-                cleanup=Cleanup.PENDING,
-            )
-
-    @staticmethod
     def _unit_healthy(unit: _Unit) -> bool:
-        """Use the same native liveness evidence in monitoring and presentation."""
-        if unit.native_stopped or (unit.monitor is not None and unit.monitor.done()):
-            return False
-        handle = unit.handle
-        if isinstance(handle, InternetAccess):
-            children = (handle.reverse.child,) + (
-                (handle.proxy,) if handle.proxy else ()
-            )
-        elif isinstance(handle, BridgedAccess):
-            if handle.heartbeat.done():
-                return False
-            children = (handle.remote,) + (
-                (handle.local.child,) if handle.local else ()
-            )
-        else:
-            children = (handle.child,)
-        if unit.management is not None:
-            children += (unit.management.child,)
-        return all(
-            c.process.returncode is None and not c.output_failed for c in children
+        """Observe the concrete owner's liveness without inspecting native children."""
+        return (
+            not unit.native_stopped
+            and (unit.monitor is None or not unit.monitor.done())
+            and unit.handle.is_alive()
+            and (unit.management is None or unit.management.is_alive())
         )
 
     async def _monitor(self, unit_id: str) -> None:
-        """Fail closed on both observed violations and unexpected monitor errors."""
+        """Schedule native observations; withdraw on any unconfirmed liveness."""
+        next_path_check = asyncio.get_running_loop().time() + 5
         try:
-            await self._monitor_live(unit_id)
+            while True:
+                await asyncio.sleep(1)
+                unit = self._units.get(unit_id)
+                if unit is None:
+                    return
+                handle = unit.handle
+                if not self._unit_healthy(unit):
+                    raise OperationError(
+                        ErrorCode.NATIVE_EXIT,
+                        "Owned native transport or lease exited unexpectedly",
+                    )
+                if isinstance(unit.spec, DdsSpec):
+                    if asyncio.get_running_loop().time() >= next_path_check:
+                        next_path_check = asyncio.get_running_loop().time() + 5
+                        if (
+                            await inspect_dds_path(
+                                unit.spec.policy,
+                                unit.spec.preview,
+                                handle.path
+                                if isinstance(handle, BridgedAccess)
+                                else None,
+                            )
+                            != unit.path_facts
+                        ):
+                            raise OperationError(
+                                ErrorCode.PATH_UNKNOWN, "DDS path changed"
+                            )
+                    if not unit.spec.preview and unit.spec.policy.reclaim:
+                        check_reclaim_scope(handle, unit.spec.policy)
         except Exception as exc:
-            logger.error(
-                "Native supervision failed unit=%s error=%s",
-                unit_id,
-                type(exc).__name__,
+            code = (
+                exc.code
+                if isinstance(exc, OperationError)
+                else ErrorCode.INTERNAL_ERROR
+            )
+            logger.warning(
+                "Native supervision failed unit=%s code=%s", unit_id, code.value
             )
             result = await self.stop(unit_id)
             self._last_failure = replace(
                 result,
                 state="Failed",
-                error_code=ErrorCode.INTERNAL_ERROR,
-                message="Native supervision failed",
+                error_code=code,
+                message=str(exc)
+                if isinstance(exc, OperationError)
+                else "Native supervision failed",
             )
-
-    async def _monitor_live(self, unit_id: str) -> None:
-        """Withdraw a concrete unit when its native owner or Bridge lease fails."""
-        next_path_check = asyncio.get_running_loop().time() + 5
-        while True:
-            await asyncio.sleep(1)
-            unit = self._units.get(unit_id)
-            if unit is None:
-                return
-            handle = unit.handle
-            if (
-                isinstance(unit.spec, DdsSpec)
-                and asyncio.get_running_loop().time() >= next_path_check
-            ):
-                next_path_check = asyncio.get_running_loop().time() + 5
-                try:
-                    if (
-                        await inspect_dds_path(
-                            unit.spec.policy,
-                            unit.spec.preview,
-                            handle.path if isinstance(handle, BridgedAccess) else None,
-                        )
-                        != unit.path_facts
-                    ):
-                        raise OperationError(ErrorCode.PATH_UNKNOWN, "DDS path changed")
-                except OperationError as exc:
-                    logger.warning(
-                        "DDS supervision failed unit=%s code=%s",
-                        unit_id,
-                        exc.code.value,
-                    )
-                    result = await self.stop(unit_id)
-                    self._last_failure = replace(
-                        result, state="Failed", error_code=exc.code, message=str(exc)
-                    )
-                    return
-            if (
-                isinstance(unit.spec, DdsSpec)
-                and not unit.spec.preview
-                and unit.spec.policy.reclaim
-            ):
-                allowed = frozenset(
-                    (rule.name, rule.type) for rule in unit.spec.policy.allowlist
-                )
-                valid = volatile_scope(
-                    handle.directory, allowed, frozenset({"lan", "local"})
-                )
-                if isinstance(handle, BridgedAccess) and handle.local is not None:
-                    valid = valid and volatile_scope(
-                        handle.local.directory, allowed, frozenset({"local"})
-                    )
-                if not valid:
-                    result = await self.stop(unit_id)
-                    self._last_failure = replace(
-                        result,
-                        state="Failed",
-                        error_code=ErrorCode.ECHO_INCOMPLETE,
-                        message="Reclaim stopped: observed QoS or discovery integrity violates the stable VOLATILE scope",
-                    )
-                    return
-            if not self._unit_healthy(unit):
-                logger.warning("Native liveness lost unit=%s", unit_id)
-                result = await self.stop(unit_id)
-                self._last_failure = replace(
-                    result,
-                    state="Failed",
-                    error_code=ErrorCode.NATIVE_EXIT,
-                    message="Owned native transport or lease exited unexpectedly",
-                )
-                return
 
     @property
     def preparing_request_id(self) -> str | None:
-        """Expose the request identity while preparation is still awaiting facts."""
-        return self._preparing_id
+        request = self._request
+        return request.request_id if request and request.prepared is None else None
 
     async def cancel(self, request_id: str) -> OpResult:
         async with self._lock:
-            preparing = self._preparing_id == request_id
-            if preparing:
-                self._prepare_canceled = True
-            if self._request and self._request.prepared.request_id == request_id:
+            request = self._request
+            retiring = None
+            if request and request.request_id == request_id:
                 self._clear_request()
-            active = self._active_request
-            if active and active.prepared.request_id == request_id:
-                active.canceled.set()
+                if request.expiry is not None:
+                    retiring = request.task
             for entry in self._tasks.values():
                 if entry.request_id == request_id:
                     entry.cancel()
-            retiring = self._retiring
         if retiring is not None:
-            result = await asyncio.shield(retiring)
-            if result.cleanup is not Cleanup.CONFIRMED:
-                return result
-        logger.debug("Cancellation requested")
-        return OpResult(
-            "Canceled",
-            request_id,
-            self._id,
-            message="Preparation cancellation requested; awaiting cleanup"
-            if preparing
-            else "",
-        )
+            return await asyncio.shield(retiring)
+        return OpResult("Canceled", request_id, self._id)
 
     async def stop(self, unit_id: str) -> OpResult:
         """Join the unit's withdrawal; canceling a waiter cannot cancel cleanup."""
@@ -1509,7 +1401,6 @@ class Session:
                 completion = active.completion
             elif unit is not None:
                 if unit.withdrawal is None or unit.withdrawal.done():
-                    unit.stopping = True
                     self._set_pending(
                         unit_id,
                         _failure(
@@ -1537,11 +1428,9 @@ class Session:
 
     def _set_pending(self, unit_id: str, result: OpResult) -> None:
         """Replace evidence for this unit only; independent owners are untouched."""
-        self._pending[:] = [
-            entry for entry in self._pending if entry.unit_id != unit_id
-        ]
+        self._risks[:] = [entry for entry in self._risks if entry.unit_id != unit_id]
         if result.cleanup is not Cleanup.CONFIRMED:
-            self._pending.append(result)
+            self._risks.append(result)
 
     async def _withdraw_unit(self, unit_id: str, unit: _Unit) -> OpResult:
         """Release dependencies, native owner, then its management entry in order."""
@@ -1593,7 +1482,6 @@ class Session:
         )
         async with self._lock:
             self._set_pending(unit_id, result)
-            unit.stopping = False
             if result.cleanup is Cleanup.CONFIRMED:
                 self._units.pop(unit_id, None)
         logger.log(
@@ -1607,7 +1495,7 @@ class Session:
     async def _withdraw_native(self, unit: _Unit) -> OpResult:
         """Do not re-stop a confirmed native owner when only its entry remains."""
         if not unit.native_stopped:
-            result = await self._stop_owner(unit.handle)
+            result = await unit.handle.stop()
             if result.cleanup is not Cleanup.CONFIRMED:
                 return result
             unit.native_stopped = True
@@ -1616,51 +1504,38 @@ class Session:
             if result.cleanup is not Cleanup.CONFIRMED:
                 return result
             unit.management = None
-        if unit.management_work is not None:
-            try:
-                remove_management_work(unit.management_work)
-            except (OSError, OperationError):
-                return replace(
-                    _failure(
-                        ErrorCode.CLEANUP_PENDING,
-                        "Management directory retained",
-                        cleanup=Cleanup.PENDING,
-                    ),
-                    retained_artifacts=(str(unit.management_work),),
-                )
-            unit.management_work = None
         return OpResult("Stopped")
 
     async def _discard_resume(self) -> None:
-        partial, spec = self._resume.partial, self._resume_request
-        if partial is None or spec is None:
+        if self._resume is None:
             return
-        if spec.entry is not None:
-            await self._entry_candidate(spec)
-        else:
-            await self._ssh_facts(spec.path, spec.target)
-        result, transport_cleanup = await discard_managed_partial(
+        spec, partial = self._resume
+        if partial.direction == "upload":
+            if spec.entry is not None:
+                await self._entry_candidate(spec)
+            else:
+                await self._ssh_facts(spec.path, spec.target)
+        slot = ResumeSlot(partial)
+        result, transport_cleanup, retained = await discard_managed_partial(
             spec.path,
             spec.entry,
-            self._resume,
+            slot,
             self._journal,
         )
+        for index, owner in enumerate(retained):
+            self._pending_entries[f"{partial.unit_id}:discard:{index}"] = owner
         self._set_pending(
             partial.unit_id,
             replace(result, unit_id=partial.unit_id, session_id=self._id),
         )
-        if self._resume.partial is None or transport_cleanup is not Cleanup.CONFIRMED:
-            self._resume_request = None
+        if slot.partial is None or transport_cleanup is not Cleanup.CONFIRMED:
+            self._resume = None
 
     async def disconnect(self) -> OpResult:
         """Join one complete session withdrawal without canceling it on waiter exit."""
         async with self._lock:
             if self._disconnect_task is None or self._disconnect_task.done():
-                self._stopping = True
                 self._clear_request()
-                if self._active_request:
-                    self._active_request.canceled.set()
-                self._prepare_canceled = True
                 for entry in self._tasks.values():
                     entry.cancel()
                 self._disconnect_task = asyncio.create_task(self._finish_disconnect())
@@ -1668,43 +1543,31 @@ class Session:
         return await asyncio.shield(task)
 
     async def _finish_disconnect(self) -> OpResult:
-        starting, retiring = self._starting, self._retiring
+        request = self._request
         tasks = tuple(self._tasks.values())
         try:
+            if request is not None and request.task is not None:
+                await asyncio.shield(request.task)
             if tasks:
                 await asyncio.gather(
                     *(asyncio.shield(entry.completion) for entry in tasks),
                     return_exceptions=True,
                 )
-            if starting is not None:
-                await asyncio.shield(starting)
-            if retiring is not None:
-                try:
-                    await asyncio.shield(retiring)
-                except Exception as exc:
-                    logger.error(
-                        "Retiring request cleanup failed: %s", type(exc).__name__
-                    )
-                    self._pending.append(
-                        _failure(
-                            ErrorCode.CLEANUP_PENDING,
-                            "Retiring request cleanup failed",
-                            self._id,
-                            cleanup=Cleanup.PENDING,
-                        )
-                    )
+            for request_id, management in tuple(self._pending_entries.items()):
+                await self._release_preparation(management, self._id, request_id)
             try:
                 await self._discard_resume()
             except Exception as exc:
                 logger.error("Resume cleanup failed: %s", type(exc).__name__)
-                self._pending.append(
-                    _failure(
-                        ErrorCode.CLEANUP_PENDING,
-                        "Resume cleanup failed",
-                        self._id,
-                        cleanup=Cleanup.PENDING,
+                if self._resume is None:
+                    self._risks.append(
+                        _failure(
+                            ErrorCode.CLEANUP_PENDING,
+                            "Resume cleanup failed",
+                            self._id,
+                            cleanup=Cleanup.PENDING,
+                        )
                     )
-                )
             for uid in tuple(self._units):
                 try:
                     await self.stop(uid)
@@ -1712,7 +1575,7 @@ class Session:
                     logger.error(
                         "Unit cleanup failed unit=%s error=%s", uid, type(exc).__name__
                     )
-                    self._pending.append(
+                    self._risks.append(
                         _failure(
                             ErrorCode.CLEANUP_PENDING,
                             "Unit cleanup failed",
@@ -1721,9 +1584,16 @@ class Session:
                             cleanup=Cleanup.PENDING,
                         )
                     )
-        finally:
-            async with self._lock:
-                self._stopping = False
+        except Exception as exc:
+            logger.error("Session withdrawal failed: %s", type(exc).__name__)
+            self._risks.append(
+                _failure(
+                    ErrorCode.CLEANUP_PENDING,
+                    "Session withdrawal failed",
+                    self._id,
+                    cleanup=Cleanup.PENDING,
+                )
+            )
         async with self._lock:
             if self._units or self._tasks or self._pending:
                 return _failure(

@@ -9,6 +9,7 @@ import shlex
 import signal
 import socket
 import stat
+import tempfile
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -350,15 +351,75 @@ class ManagementHandle:
 
     path: SshPath
     child: Child
+    work: Path | None = None
+    remote_path: SshPath | None = None
+    stopped: bool = False
+
+    def is_alive(self) -> bool:
+        return not self.stopped and self.child.is_alive()
+
+
+class ManagementCleanupError(OperationError):
+    """A known master was not withdrawn; the caller must retain this owner."""
+
+    def __init__(self, handle: ManagementHandle) -> None:
+        super().__init__(
+            ErrorCode.CLEANUP_PENDING, "SSH management withdrawal unconfirmed"
+        )
+        self.handle = handle
 
 
 async def acquire_management(
-    path: SshPath, terminal: Terminal | None = None
+    path: SshPath,
+    terminal: Terminal | None = None,
+    *,
+    remote: SshPath | None = None,
 ) -> ManagementHandle:
-    """Start a private native Master; use TTY only on explicit interactive request."""
-    context = terminal.authentication() if terminal is not None else nullcontext(None)
-    with context as foreground:
-        return await _acquire_management(path, foreground)
+    """Own a new private workspace unless an explicit caller-owned socket was supplied."""
+    work = None
+    handle = None
+    if path.control is None:
+        private_directory(path.config.parent)
+        work = Path(tempfile.mkdtemp(prefix="m-", dir=path.config.parent))
+        path = replace(path, control=work / "ctl")
+    elif remote is not None:
+        raise OperationError(
+            ErrorCode.INVALID_SCOPE, "Remote config needs an owned workspace"
+        )
+    try:
+        context = (
+            terminal.authentication() if terminal is not None else nullcontext(None)
+        )
+        with context as foreground:
+            handle = await _acquire_management(path, foreground)
+            handle.work = work
+        if remote is not None:
+            handle.remote_path = write_config(
+                work / "remote.conf",
+                remote.alias,
+                remote.host,
+                remote.address,
+                remote.known_hosts,
+                handle.path,
+            )
+        return handle
+    except ManagementCleanupError as exc:
+        exc.handle.work = work
+        raise
+    except BaseException as exc:
+        if handle is not None:
+            if (await release_management(handle)).cleanup is not Cleanup.CONFIRMED:
+                raise ManagementCleanupError(handle) from exc
+        elif work is not None and not (
+            isinstance(exc, OperationError) and exc.code is ErrorCode.CLEANUP_PENDING
+        ):
+            try:
+                remove_management_work(work)
+            except (OSError, OperationError) as cleanup:
+                raise OperationError(
+                    ErrorCode.CLEANUP_PENDING, "SSH workspace withdrawal unconfirmed"
+                ) from cleanup
+        raise
 
 
 async def _acquire_management(
@@ -436,9 +497,10 @@ async def _acquire_management(
             await asyncio.sleep(0.05)
         raise OperationError(ErrorCode.AUTH_FAILED, "SSH management not established")
     except BaseException:
-        result = await terminate(child, loop.time() + 7)
+        handle = ManagementHandle(path, child)
+        result = await release_management(handle)
         if result.cleanup is not Cleanup.CONFIRMED:
-            raise OperationError(ErrorCode.CLEANUP_PENDING, result.message) from None
+            raise ManagementCleanupError(handle) from None
         raise
 
 
@@ -467,6 +529,26 @@ def remove_management_work(work: Path) -> None:
 
 async def release_management(handle: ManagementHandle) -> OpResult:
     """Terminate the actual owned master and verify the control socket is gone."""
+    if not handle.stopped:
+        result = await _release_master(handle)
+        if result.cleanup is not Cleanup.CONFIRMED:
+            return result
+        handle.stopped = True
+    if handle.work is not None:
+        try:
+            remove_management_work(handle.work)
+        except (OSError, OperationError):
+            return OpResult(
+                "Unknown",
+                error_code=ErrorCode.CLEANUP_PENDING,
+                cleanup=Cleanup.PENDING,
+                retained_artifacts=(str(handle.work),),
+            )
+        handle.work = None
+    return OpResult("Stopped")
+
+
+async def _release_master(handle: ManagementHandle) -> OpResult:
     loop = asyncio.get_running_loop()
     # Let OpenSSH close its own channels and reap its ProxyCommand before group
     # termination. Only address a socket verified to belong to this live owner.

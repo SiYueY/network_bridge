@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -11,7 +12,14 @@ from unittest.mock import AsyncMock, patch
 
 from network_bridge.config import validate
 from network_bridge.diagnostics import configure_logging
-from network_bridge.files import TransferSpec, run_managed_transfer
+from network_bridge.files import (
+    PartialTransfer,
+    ResumeSlot,
+    TransferSpec,
+    _observe,
+    discard_managed_partial,
+    run_managed_transfer,
+)
 from network_bridge.model import (
     Cleanup,
     Config,
@@ -30,11 +38,17 @@ from network_bridge.process import spawn, terminate
 from network_bridge.session import (
     Confirmation,
     LocalShellRequest,
+    ManagedFileRequest,
     MappingSpec,
     PreparedOperation,
     Session,
 )
-from network_bridge.ssh import build_argv, write_config
+from network_bridge.ssh import (
+    ManagementHandle,
+    build_argv,
+    release_management,
+    write_config,
+)
 from network_bridge.tcp import ForwardSpec
 from network_bridge.tui.commands import parse
 from network_bridge.tui.screens import (
@@ -84,9 +98,7 @@ class QualityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rollback_failure_keeps_owner_and_allows_retry(self):
         owner = SimpleNamespace(
-            child=SimpleNamespace(
-                process=SimpleNamespace(returncode=None), output_failed=False
-            ),
+            is_alive=lambda: True,
             stop=AsyncMock(side_effect=[RuntimeError("fixture"), OpResult("Stopped")]),
         )
         prepared = await self.session.prepare(self.spec)
@@ -169,15 +181,11 @@ class QualityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disconnect_continues_other_owners(self):
         first = SimpleNamespace(
-            child=SimpleNamespace(
-                process=SimpleNamespace(returncode=None), output_failed=False
-            ),
+            is_alive=lambda: True,
             stop=AsyncMock(side_effect=[RuntimeError("fixture"), OpResult("Stopped")]),
         )
         second = SimpleNamespace(
-            child=SimpleNamespace(
-                process=SimpleNamespace(returncode=None), output_failed=False
-            ),
+            is_alive=lambda: True,
             stop=AsyncMock(return_value=OpResult("Stopped")),
         )
         with patch("network_bridge.session.start_forward", side_effect=[first, second]):
@@ -209,9 +217,7 @@ class QualityTests(unittest.IsolatedAsyncioTestCase):
             return OpResult("Stopped")
 
         owner = SimpleNamespace(
-            child=SimpleNamespace(
-                process=SimpleNamespace(returncode=None), output_failed=False
-            ),
+            is_alive=lambda: True,
             stop=AsyncMock(side_effect=stop),
         )
         prepared = await self.session.prepare(self.spec)
@@ -244,9 +250,7 @@ class QualityTests(unittest.IsolatedAsyncioTestCase):
             return OpResult("Stopped")
 
         owner = SimpleNamespace(
-            child=SimpleNamespace(
-                process=SimpleNamespace(returncode=None), output_failed=False
-            ),
+            is_alive=lambda: True,
             stop=AsyncMock(side_effect=stop),
         )
 
@@ -292,9 +296,7 @@ class QualityTests(unittest.IsolatedAsyncioTestCase):
             return OpResult("Stopped")
 
         owner = SimpleNamespace(
-            child=SimpleNamespace(
-                process=SimpleNamespace(returncode=None), output_failed=False
-            ),
+            is_alive=lambda: True,
             stop=AsyncMock(side_effect=stop),
         )
         prepared = await self.session.prepare(self.spec)
@@ -394,11 +396,184 @@ class QualityTests(unittest.IsolatedAsyncioTestCase):
             waiter.cancel()
             await asyncio.sleep(0)
             release.set()
-            result, cleanup = await asyncio.wait_for(waiter, 2)
+            result, cleanup, retained = await asyncio.wait_for(waiter, 2)
+        self.assertFalse(retained)
         self.assertEqual(result.commit, "committed")
         self.assertEqual(result.verification, "verified")
         self.assertEqual(cleanup, Cleanup.CONFIRMED)
-        self.assertFalse(list(self.root.glob("file-*")))
+        self.assertFalse(list(self.root.glob("m-*")))
+
+    async def test_owned_ssh_workspace_is_removed_only_by_owner(self):
+        work = self.root / "m-owned"
+        work.mkdir(mode=0o700)
+        config = work / "remote.conf"
+        config.write_text("fixture")
+        config.chmod(0o600)
+        child = await spawn(("/bin/true",))
+        await child.process.wait()
+        handle = ManagementHandle(replace(self.path, control=work / "ctl"), child, work)
+        self.assertEqual((await release_management(handle)).cleanup, Cleanup.CONFIRMED)
+        self.assertFalse(work.exists())
+        self.assertTrue(self.known.exists())
+        self.assertTrue(self.path.config.exists())
+        self.assertEqual((await release_management(handle)).cleanup, Cleanup.CONFIRMED)
+
+    async def test_preparation_entry_owner_survives_failed_withdrawal(self):
+        work = self.root / "m-owned"
+        work.mkdir(mode=0o700)
+        owner = ManagementHandle(replace(self.path, control=work / "ctl"), None, work)
+        pending = OpResult(
+            "Unknown", error_code=ErrorCode.CLEANUP_PENDING, cleanup=Cleanup.PENDING
+        )
+        with (
+            patch.object(self.session, "_preparation_entry", return_value=self.path),
+            patch("network_bridge.session.acquire_management", return_value=owner),
+            patch.object(
+                self.session,
+                "_facts",
+                side_effect=OperationError(ErrorCode.PATH_UNKNOWN, "fixture"),
+            ),
+            patch(
+                "network_bridge.session.release_management",
+                side_effect=[pending, OpResult("Stopped")],
+            ) as close,
+        ):
+            result = await self.session.prepare(self.spec)
+            self.assertEqual(result.cleanup, Cleanup.PENDING)
+            self.assertEqual(len(self.session.snapshot().pending), 1)
+            self.assertIn(owner, self.session._pending_entries.values())
+            self.assertEqual(
+                (await self.session.prepare(self.spec)).error_code, ErrorCode.BUSY
+            )
+            self.assertEqual(
+                (await self.session.disconnect()).cleanup, Cleanup.CONFIRMED
+            )
+            self.assertEqual(close.await_count, 2)
+            self.assertFalse(self.session.snapshot().pending)
+
+    async def test_repeated_prepared_cancel_joins_one_withdrawal(self):
+        owner = ManagementHandle(self.path, None)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def close(_owner):
+            entered.set()
+            await release.wait()
+            return OpResult("Stopped")
+
+        with (
+            patch.object(self.session, "_preparation_entry", return_value=self.path),
+            patch("network_bridge.session.acquire_management", return_value=owner),
+            patch.object(self.session, "_facts", return_value=("fixture",)),
+            patch(
+                "network_bridge.session.release_management", side_effect=close
+            ) as stop,
+        ):
+            prepared = await self.session.prepare(self.spec)
+            first = asyncio.create_task(self.session.cancel(prepared.request_id))
+            await asyncio.wait_for(entered.wait(), 2)
+            second = asyncio.create_task(self.session.cancel(prepared.request_id))
+            await asyncio.sleep(0)
+            self.assertFalse(second.done())
+            release.set()
+            for result in await asyncio.gather(first, second):
+                self.assertEqual(result.state, "Canceled")
+                self.assertEqual(result.cleanup, Cleanup.CONFIRMED)
+            stop.assert_awaited_once()
+
+    async def test_download_discard_needs_no_remote_connection(self):
+        stage = self.root / "stage"
+        stage.mkdir(mode=0o700)
+        (stage / "stage").write_bytes(b"partial")
+        info = stage.stat()
+        spec = TransferSpec(
+            self.root / "target", "/tmp/source", 4096, 10, 10, True, resume=True
+        )
+        partial = PartialTransfer(
+            "download",
+            spec,
+            (),
+            str(stage),
+            "fixture",
+            local_directory=(info.st_dev, info.st_ino),
+        )
+        slot = ResumeSlot(partial)
+        with patch(
+            "network_bridge.files.acquire_management",
+            side_effect=AssertionError("offline"),
+        ) as connect:
+            result, cleanup, retained = await discard_managed_partial(
+                self.path, self.path, slot, None
+            )
+        connect.assert_not_called()
+        self.assertEqual(result.cleanup, Cleanup.CONFIRMED)
+        self.assertEqual(cleanup, Cleanup.CONFIRMED)
+        self.assertFalse(retained)
+        self.assertIsNone(slot.partial)
+        self.assertFalse(stage.exists())
+
+    async def test_resume_preflight_failure_retains_old_partial(self):
+        stage = self.root / "stage"
+        stage.mkdir(mode=0o700)
+        info = stage.stat()
+        spec = TransferSpec(
+            self.root / "target", "/tmp/source", 4096, 10, 10, True, resume=True
+        )
+        request = ManagedFileRequest(self.path, "robot", "download", spec)
+        partial = PartialTransfer(
+            "download",
+            spec,
+            (),
+            str(stage),
+            "fixture",
+            local_directory=(info.st_dev, info.st_ino),
+        )
+        self.session._resume = (request, partial)
+        self.session._set_pending(
+            "fixture", OpResult("Failed", unit_id="fixture", cleanup=Cleanup.PENDING)
+        )
+        prepared = await self.session.prepare(request)
+        self.assertIsInstance(prepared, PreparedOperation)
+        with patch.object(
+            self.session,
+            "_execute_task",
+            return_value=OpResult("Failed", error_code=ErrorCode.VERIFY_FAILED),
+        ):
+            result = await self.session.start(
+                prepared.request_id,
+                Confirmation(prepared.request_id, prepared.session_id, prepared.scope),
+            )
+        self.assertEqual(result.cleanup, Cleanup.PENDING)
+        self.assertEqual(self.session._resume, (request, partial))
+        self.assertIn(str(stage), result.retained_artifacts)
+        with patch(
+            "network_bridge.files.acquire_management",
+            side_effect=AssertionError("offline"),
+        ):
+            self.assertEqual(
+                (await self.session.disconnect()).cleanup, Cleanup.CONFIRMED
+            )
+        self.assertFalse(stage.exists())
+
+    async def test_digest_cancellation_waits_for_actual_worker(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def digest(*args):
+            entered.set()
+            release.wait(2)
+            return "fixture", ()
+
+        with patch("network_bridge.files._digest", side_effect=digest):
+            task = asyncio.create_task(_observe(self.root / "fixture", 0))
+            try:
+                while not entered.is_set():
+                    await asyncio.sleep(0.01)
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
 
 
 class BoundaryTests(unittest.TestCase):

@@ -692,8 +692,8 @@ async def bridge_auth_case():
                 assert isinstance(prepared, PreparedOperation), prepared
                 lease = session._request.management
                 session._expire(prepared.request_id)
-                if session._retiring is not None:
-                    await asyncio.shield(session._retiring)
+                if session._request is not None:
+                    await asyncio.shield(session._request.task)
                 assert (
                     lease.child.process.returncode is not None
                     and not lease.path.control.exists()

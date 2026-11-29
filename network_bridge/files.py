@@ -21,14 +21,14 @@ from network_bridge.model import (
     VerificationState,
 )
 from network_bridge.process import CommandResult, run
-from network_bridge.recovery import RiskJournal, private_directory
+from network_bridge.recovery import RiskJournal
 from network_bridge.ssh import (
+    ManagementCleanupError,
+    ManagementHandle,
     SshPath,
     acquire_management,
     build_argv,
     release_management,
-    remove_management_work,
-    write_config,
 )
 from network_bridge.terminal import Terminal
 
@@ -115,6 +115,17 @@ def _digest(
     ):
         raise OperationError(ErrorCode.VERIFY_FAILED, "File changed during observation")
     return digest.hexdigest(), _identity(after)
+
+
+async def _observe(
+    path: Path, size: int, prefix: int | None = None
+) -> tuple[str, tuple[int, ...]]:
+    task = asyncio.create_task(asyncio.to_thread(_digest, path, size, prefix))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
 
 
 @dataclass(frozen=True)
@@ -206,8 +217,8 @@ async def _verified_prefix(partial: Path, source: Path, size: int) -> int:
         raise OperationError(
             ErrorCode.VERIFY_FAILED, "Partial exceeds confirmed source size"
         )
-    observed, _ = await asyncio.to_thread(_digest, partial, length)
-    expected, _ = await asyncio.to_thread(_digest, source, size, length)
+    observed, _ = await _observe(partial, length)
+    expected, _ = await _observe(source, size, length)
     if observed != expected:
         raise OperationError(ErrorCode.VERIFY_FAILED, "Partial prefix mismatch")
     return length
@@ -296,12 +307,12 @@ async def _batch(
     finally:
         if not task.done():
             task.cancel()
-            outcomes = await asyncio.gather(task, return_exceptions=True)
-            if (
-                isinstance(outcomes[0], OperationError)
-                and outcomes[0].code is ErrorCode.CLEANUP_PENDING
-            ):
-                raise outcomes[0]
+        (outcome,) = await asyncio.gather(task, return_exceptions=True)
+        if (
+            isinstance(outcome, OperationError)
+            and outcome.code is ErrorCode.CLEANUP_PENDING
+        ):
+            raise outcome
 
 
 def _check(result: CommandResult) -> None:
@@ -350,8 +361,8 @@ async def _remove_remote_stage(
 ) -> None:
     """Remove only the caller's confirmed, pre-existing owned SFTP stage."""
     deadline = asyncio.get_running_loop().time() + 10
-    for command in ("rm " + _arg(directory + "/payload"), "rmdir " + _arg(directory)):
-        _check(await _batch(path, spec, command, deadline))
+    command = "rm " + _arg(directory + "/payload") + "\n" + "rmdir " + _arg(directory)
+    _check(await _batch(path, spec, command, deadline))
 
 
 def _hardlink_refused(result: CommandResult, stage: str, target: str) -> bool:
@@ -418,9 +429,7 @@ async def upload(
     """
     _preflight(spec, upload=True)
     deadline = asyncio.get_running_loop().time() + spec.timeout
-    digest, identity = await asyncio.to_thread(
-        _digest, spec.local_path, spec.expected_size
-    )
+    digest, identity = await _observe(spec.local_path, spec.expected_size)
     partial = _partial(resume_slot, path, spec, "upload", unit_id)
     if spec.resume and resume_slot is None:
         raise OperationError(
@@ -444,8 +453,7 @@ async def upload(
     stage = stage_dir + "/payload"
     commit: CommitState = "not_committed"
     verification: VerificationState = "not_verified"
-    owned = partial is not None
-    stage_ready = owned
+    stage_state = "ready" if partial else "unknown"
     cleanup = Cleanup.CONFIRMED
     if journal is not None and partial is None:
         if path.host_key is None:
@@ -488,7 +496,6 @@ async def upload(
             ErrorCode.PATH_UNSAFE, "Cannot create upload verification stage"
         ) from exc
     native_pending = False
-    local_pending = False
     if partial:
         resume_slot.partial = None
     directory_identity = _stage_identity(temp)
@@ -500,10 +507,10 @@ async def upload(
                 raise OperationError(
                     ErrorCode.CLEANUP_PENDING, "Stage creation not confirmed"
                 )
-            owned = True
+            stage_state = "owned"
             record()
             _check(await _batch(path, spec, "chmod 700 " + _arg(stage_dir), deadline))
-            stage_ready = True
+            stage_state = "ready"
             verb = "put"
             length = 0
         else:
@@ -521,7 +528,7 @@ async def upload(
                 )
             )
         await _readback(path, spec, stage, check, deadline)
-        observed, _ = await asyncio.to_thread(_digest, check, spec.expected_size)
+        observed, _ = await _observe(check, spec.expected_size)
         if observed != digest or _identity(spec.local_path.lstat()) != identity:
             verification = "mismatch"
             raise OperationError(
@@ -557,7 +564,7 @@ async def upload(
             verification = "not_verified"
             check.unlink()
             await _readback(path, spec, spec.target_path, check, deadline)
-            final, _ = await asyncio.to_thread(_digest, check, spec.expected_size)
+            final, _ = await _observe(check, spec.expected_size)
             verification = "verified" if final == digest else "mismatch"
             if verification == "mismatch":
                 raise OperationError(
@@ -566,18 +573,18 @@ async def upload(
     except OperationError as exc:
         error = exc
         native_pending = exc.code is ErrorCode.CLEANUP_PENDING
-        if not owned or native_pending:
+        if stage_state == "unknown" or native_pending:
             cleanup = Cleanup.PENDING
     except OSError as exc:
         error = OperationError(ErrorCode.PATH_UNSAFE, str(exc))
-        if not owned:
+        if stage_state == "unknown":
             cleanup = Cleanup.PENDING
     except asyncio.CancelledError:
         # Preserve unknown commit; the cleanup below must finish before reporting.
         error = OperationError(ErrorCode.CANCELED, "Upload canceled")
-        if not owned:
+        if stage_state == "unknown":
             cleanup = Cleanup.PENDING
-        elif spec.resume and stage_ready and commit == "not_committed":
+        elif spec.resume and stage_state == "ready" and commit == "not_committed":
             resume_slot.partial = PartialTransfer(
                 "upload",
                 spec,
@@ -594,7 +601,11 @@ async def upload(
         cleanup = Cleanup.PENDING
         native_pending = True
     finally:
-        if owned and commit != "unknown" and cleanup is Cleanup.CONFIRMED:
+        if (
+            stage_state != "unknown"
+            and commit != "unknown"
+            and cleanup is Cleanup.CONFIRMED
+        ):
             try:
                 # The file may not exist if an earlier put failed; leave the directory
                 # pending rather than ignore an unverified removal.
@@ -610,17 +621,17 @@ async def upload(
                     "Remote stage cleanup unconfirmed: %s", type(exc).__name__
                 )
                 cleanup = Cleanup.PENDING
-        elif owned:
+        elif stage_state != "unknown":
             cleanup = Cleanup.PENDING
+        retained = (stage_dir,) if cleanup is Cleanup.PENDING else ()
         if not native_pending:
             try:
                 _remove_local_stage(temp, directory_identity)
             except (OSError, OperationError):
-                local_pending = True
-    retained = (stage_dir,) if cleanup is Cleanup.PENDING else ()
-    if native_pending or local_pending:
-        retained += (str(temp),)
-        cleanup = Cleanup.PENDING
+                retained += (str(temp),)
+        else:
+            retained += (str(temp),)
+        cleanup = Cleanup.PENDING if retained else Cleanup.CONFIRMED
     if error is not None:
         return _failure(error, commit, verification, cleanup, retained)
     return OpResult(
@@ -735,8 +746,8 @@ async def download(
         else:
             for file in (stage, check):
                 await _readback(path, spec, spec.target_path, file, deadline)
-        a, _ = await asyncio.to_thread(_digest, stage, spec.expected_size)
-        b, _ = await asyncio.to_thread(_digest, check, spec.expected_size)
+        a, _ = await _observe(stage, spec.expected_size)
+        b, _ = await _observe(check, spec.expected_size)
         if a != b:
             verification = "mismatch"
             raise OperationError(ErrorCode.VERIFY_FAILED, "Remote observations differ")
@@ -781,7 +792,7 @@ async def download(
                 },
             )
         _sync_published_file(target)
-        final, _ = await asyncio.to_thread(_digest, target, spec.expected_size)
+        final, _ = await _observe(target, spec.expected_size)
         verification = "verified" if final == a else "mismatch"
         if verification == "mismatch":
             raise OperationError(ErrorCode.VERIFY_FAILED, "Committed content mismatch")
@@ -851,17 +862,17 @@ async def download(
 
 
 async def discard_partial(
-    path: SshPath, slot: ResumeSlot, journal: RiskJournal | None
+    path: SshPath | None, slot: ResumeSlot, journal: RiskJournal | None
 ) -> None:
     """Discard only a current Session's pre-commit owned stage after target verification."""
     partial = slot.partial
     if partial is None:
         return
-    if _target(path) != partial.target:
-        raise OperationError(
-            ErrorCode.IDENTITY_MISMATCH, "Partial target identity changed"
-        )
     if partial.direction == "upload":
+        if path is None or _target(path) != partial.target:
+            raise OperationError(
+                ErrorCode.IDENTITY_MISMATCH, "Partial target identity changed"
+            )
         await _remove_remote_stage(path, partial.spec, partial.stage_dir)
     else:
         directory = Path(partial.stage_dir)
@@ -869,6 +880,28 @@ async def discard_partial(
     if journal is not None:
         journal.finish(partial.unit_id, "managed_stage")
     slot.partial = None
+
+
+async def _close_entries(
+    *entries: ManagementHandle | None,
+) -> tuple[ManagementHandle, ...]:
+    """Return only actual owners whose withdrawal has not been confirmed."""
+    retained = []
+    for entry in entries:
+        if entry is None:
+            continue
+        try:
+            closing = asyncio.create_task(release_management(entry))
+            try:
+                result = await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                result = await asyncio.shield(closing)
+            if result.cleanup is Cleanup.CONFIRMED:
+                continue
+        except Exception as exc:
+            logger.error("Managed SSH withdrawal failed: %s", type(exc).__name__)
+        retained.append(entry)
+    return tuple(retained)
 
 
 async def run_managed_transfer(
@@ -880,25 +913,16 @@ async def run_managed_transfer(
     unit_id: str,
     resume_slot: ResumeSlot | None,
     terminal: Terminal | None,
-) -> tuple[OpResult, Cleanup]:
-    """Own one dedicated SFTP transport through transfer and verified cleanup.
-
-    Transport cleanup evidence is distinct from a retained partial.
-    Session may resume only when that evidence is confirmed.
-    """
+) -> tuple[OpResult, Cleanup, tuple[ManagementHandle, ...]]:
+    """Execute one native transfer; preserve the result across SSH withdrawal."""
     if direction not in {"upload", "download"} or path.control is not None:
         raise OperationError(
             ErrorCode.INVALID_SCOPE, "Managed transfer needs an independent transport"
         )
-    private_directory(path.config.parent)
-    work = Path(tempfile.mkdtemp(prefix="file-", dir=path.config.parent))
     management = None
-    result = None
     cleanup = Cleanup.CONFIRMED
     try:
-        management = await acquire_management(
-            replace(path, control=work / "ctl"), terminal
-        )
+        management = await acquire_management(path, terminal)
         transfer = upload if direction == "upload" else download
         result = await transfer(
             management.path,
@@ -908,42 +932,43 @@ async def run_managed_transfer(
             resume_slot=resume_slot,
         )
     except OperationError as exc:
-        if exc.code is ErrorCode.CLEANUP_PENDING and management is None:
+        if isinstance(exc, ManagementCleanupError):
+            management = exc.handle
+        elif exc.code is ErrorCode.CLEANUP_PENDING and management is None:
             cleanup = Cleanup.PENDING
-        raise
+        result = _failure(
+            exc,
+            "not_committed",
+            "not_verified",
+            Cleanup.PENDING
+            if exc.code is ErrorCode.CLEANUP_PENDING
+            and not isinstance(exc, ManagementCleanupError)
+            else Cleanup.CONFIRMED,
+        )
+    except asyncio.CancelledError:
+        result = _failure(
+            OperationError(ErrorCode.CANCELED, "Transfer canceled"),
+            "not_committed",
+            "not_verified",
+            Cleanup.CONFIRMED,
+        )
+    except Exception as exc:
+        logger.error("Managed transfer failed: %s", type(exc).__name__)
+        if resume_slot is not None:
+            resume_slot.partial = None
+        result = _failure(
+            OperationError(
+                ErrorCode.INTERNAL_ERROR, "Unexpected managed transfer failure"
+            ),
+            "unknown",
+            "not_verified",
+            Cleanup.PENDING,
+        )
     finally:
-        if management is not None:
-            try:
-                closing = asyncio.create_task(release_management(management))
-                try:
-                    cleanup = (await asyncio.shield(closing)).cleanup
-                except asyncio.CancelledError:
-                    # A committed result must not disappear because a caller
-                    # canceled while its independent transport was retiring.
-                    cleanup = (await asyncio.shield(closing)).cleanup
-            except Exception as exc:
-                logger.error(
-                    "Managed SFTP transport cleanup failed: %s", type(exc).__name__
-                )
-                cleanup = Cleanup.PENDING
-        if cleanup is Cleanup.CONFIRMED:
-            try:
-                work.rmdir()
-            except OSError:
-                cleanup = Cleanup.PENDING
-        if cleanup is not Cleanup.CONFIRMED:
-            if result is None:
-                raise OperationError(
-                    ErrorCode.CLEANUP_PENDING, "Managed transport cleanup unverified"
-                )
-            result = replace(
-                result,
-                cleanup=Cleanup.PENDING,
-                retained_artifacts=result.retained_artifacts + (str(work),),
-            )
-    if result is None:
-        raise RuntimeError("Managed transfer produced no result")
-    return result, cleanup
+        retained = await _close_entries(management)
+        if retained:
+            cleanup = Cleanup.PENDING
+    return result, cleanup, retained
 
 
 async def discard_managed_partial(
@@ -951,34 +976,28 @@ async def discard_managed_partial(
     bridge: SshPath | None,
     slot: ResumeSlot,
     journal: RiskJournal | None,
-) -> tuple[OpResult, Cleanup]:
-    """Discard the current verified partial using temporary owned SSH transports.
-
-    The caller validates the selected target and optional Bridge scope. A failed
-    transport withdrawal is independent of whether the file stage was removed.
-    """
+) -> tuple[OpResult, Cleanup, tuple[ManagementHandle, ...]]:
+    """Remove a local partial locally; authenticate only for a remote owned stage."""
     partial = slot.partial
     if partial is None:
-        return OpResult("Stopped"), Cleanup.CONFIRMED
-    work = Path(tempfile.mkdtemp(prefix="discard-", dir=path.config.parent))
+        return OpResult("Stopped"), Cleanup.CONFIRMED, ()
     entry = management = None
     cleanup = Cleanup.CONFIRMED
-    result = OpResult("Stopped")
     try:
-        if bridge is not None:
-            entry = await acquire_management(replace(bridge, control=work / "entry"))
-            path = write_config(
-                work / "remote.conf",
-                path.alias,
-                path.host,
-                path.address,
-                path.known_hosts,
-                entry.path,
-            )
-        management = await acquire_management(replace(path, control=work / "ctl"))
-        await discard_partial(management.path, slot, journal)
+        if partial.direction == "upload":
+            if bridge is not None:
+                entry = await acquire_management(bridge, remote=path)
+                path = entry.remote_path
+            management = await acquire_management(path)
+        await discard_partial(management.path if management else None, slot, journal)
+        result = OpResult("Stopped")
     except (OperationError, OSError) as exc:
-        if isinstance(exc, OperationError) and exc.code is ErrorCode.CLEANUP_PENDING:
+        if isinstance(exc, ManagementCleanupError):
+            if entry is None and bridge is not None:
+                entry = exc.handle
+            else:
+                management = exc.handle
+        elif isinstance(exc, OperationError) and exc.code is ErrorCode.CLEANUP_PENDING:
             cleanup = Cleanup.PENDING
         result = _failure(
             OperationError(ErrorCode.CLEANUP_PENDING, "Partial cleanup unconfirmed"),
@@ -1000,27 +1019,7 @@ async def discard_managed_partial(
             (partial.stage_dir,),
         )
     finally:
-        for owner in (management, entry):
-            if owner is not None:
-                try:
-                    if (
-                        await release_management(owner)
-                    ).cleanup is not Cleanup.CONFIRMED:
-                        cleanup = Cleanup.PENDING
-                except Exception as exc:
-                    logger.error(
-                        "Discard transport withdrawal failed: %s", type(exc).__name__
-                    )
-                    cleanup = Cleanup.PENDING
-        if cleanup is Cleanup.CONFIRMED:
-            try:
-                remove_management_work(work)
-            except (OperationError, OSError):
-                cleanup = Cleanup.PENDING
-    if cleanup is not Cleanup.CONFIRMED:
-        result = replace(
-            result,
-            cleanup=cleanup,
-            retained_artifacts=result.retained_artifacts + (str(work),),
-        )
-    return result, cleanup
+        retained = await _close_entries(management, entry)
+        if retained:
+            cleanup = Cleanup.PENDING
+    return result, cleanup, retained
