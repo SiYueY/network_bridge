@@ -1,7 +1,6 @@
 """Textual front end for the real Session; no native business owner in UI."""
 
 import logging
-import platform
 import shlex
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -15,9 +14,8 @@ from textual.events import Key
 from textual.suggester import SuggestFromList
 from textual.widgets import Button, Input, Static
 
-from network_bridge.config import load, save, validate, validate_dds
-from network_bridge.files import TransferSpec
-from network_bridge.internet import InternetSpec
+from network_bridge.config import load, save, validate
+from network_bridge.dds.access import artifact_path
 from network_bridge.model import (
     Cleanup,
     Config,
@@ -42,15 +40,20 @@ from network_bridge.session import (
     Session,
 )
 from network_bridge.ssh import SshPath, external_shell_command, target_paths
-from network_bridge.tcp import ForwardSpec
 from network_bridge.tui.commands import COMMANDS, complete, parse
 from network_bridge.tui.screens import (
     Confirm,
     Details,
     Form,
     Topics,
+    dds_candidate,
+    dds_fields,
+    forwarding_candidate,
+    internet_candidate,
     profile_candidate,
     profile_fields,
+    transfer_candidate,
+    yes,
 )
 
 logger = logging.getLogger(__name__)
@@ -270,6 +273,7 @@ class BridgeApp(App):
         if not result.error_code:
             if self.profile_name != name:
                 self.topic_selection = ()
+                self.topic_generation = None
             self.profile_name = name
         return result
 
@@ -502,6 +506,14 @@ class BridgeApp(App):
         policy = units[0].dds_policy if units else profile.dds
         if (
             self.topic_selection
+            and action == "start"
+            and (not units or self.topic_generation != units[0].unit_id)
+        ):
+            self.topic_selection = ()
+            self.topic_generation = None
+            raise ValueError("Selected topic generation expired; choose rules again.")
+        if (
+            self.topic_selection
             and units
             and self.topic_generation == units[0].unit_id
             and action == "start"
@@ -510,111 +522,58 @@ class BridgeApp(App):
                 policy,
                 filtering="allowlist",
                 allowlist=tuple(TopicRule(*pair) for pair in self.topic_selection),
-                blocklist=(),
                 reclaim=False,
             )
-        f = await self.form(
+        preview = action == "preview"
+        bridged = profile.bridge is not None
+
+        def candidate(values: dict[str, str]) -> DdsIntent:
+            return dds_candidate(policy, values, preview=preview, bridged=bridged)
+
+        fields = await self.form(
             "DDS " + action,
-            [
-                ("domain", "LAN Domain", str(policy.lan_domain) if policy else ""),
-                ("lan", "LAN interface IPv4", policy.lan_interface if policy else ""),
-                (
-                    "loopback",
-                    "Loopback Domain",
-                    str(policy.loopback_domain) if policy else "42",
-                ),
-                (
-                    "bwan",
-                    "Bridge WAN IPv4 (Bridged)",
-                    policy.bridge_wan_ip or "" if policy else "",
-                ),
-                (
-                    "lwan",
-                    "Local WAN IPv4 (Bridged)",
-                    policy.local_wan_ip or "" if policy else "",
-                ),
-                ("arch", "Bridge architecture: amd64 / arm64", ""),
-                (
-                    "filter",
-                    "Filtering: all / allowlist / blocklist",
-                    policy.filtering if policy else "",
-                ),
-                (
-                    "rules",
-                    "Rules: raw topic [type]; separate by ;",
-                    "; ".join(
-                        r.name + (" " + r.type if r.type else "")
-                        for r in (
-                            (policy.allowlist or policy.blocklist) if policy else ()
-                        )
-                    ),
-                ),
-                ("trigger", "reader / any", policy.trigger if policy else "reader"),
-                (
-                    "reclaim",
-                    "Enable reclaim only for confirmed stable VOLATILE exact rules? yes/no",
-                    "no",
-                ),
-                (
-                    "isolated",
-                    "Confirmed isolated source and traffic budget? type yes",
-                    "",
-                ),
-            ],
+            dds_fields(policy, bridged),
             "Preview has no cross-domain data path. Reader without reclaim may continue traffic after the last reader exits. Any may forward continuously.",
+            validator=candidate,
         )
-        if not f:
+        if fields is None:
             return
-        if f["isolated"] != "yes":
-            raise ValueError("Isolation and traffic budget must be confirmed.")
-        rules = tuple(
-            TopicRule(*shlex.split(r)) for r in f["rules"].split(";") if r.strip()
-        )
-        mode = f["filter"] or ("all" if action == "preview" else "")
-        policy = replace(
-            policy or DdsIntent(int(f["domain"]), f["lan"]),
-            lan_domain=int(f["domain"]),
-            lan_interface=f["lan"],
-            loopback_domain=int(f["loopback"]),
-            bridge_wan_ip=f["bwan"] or None,
-            local_wan_ip=f["lwan"] or None,
-            filtering=mode,
-            allowlist=rules if mode == "allowlist" else (),
-            blocklist=rules if mode == "blocklist" else (),
-            trigger=f["trigger"],
-            reclaim=False if action == "preview" else f["reclaim"] == "yes",
-        )
-        validate_dds(policy)
-        arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
-        if arch is None:
-            raise ValueError("Unsupported Local architecture.")
-
-        def artifact(arch: str) -> Path:
-            return self.artifact_dir / f"ddsrouter-2.3.0-humble-{arch}.AppImage"
-
-        bridge = (await self.paths("bridge"))[0] if profile.bridge else None
-        if bridge and f["arch"] not in {"amd64", "arm64"}:
-            raise ValueError("Select the actual Bridge architecture.")
+        if (
+            self.topic_selection
+            and not preview
+            and not any(
+                unit.unit_id == self.topic_generation and unit.state == "Ready"
+                for unit in self.session.snapshot().units
+            )
+        ):
+            self.topic_selection = ()
+            self.topic_generation = None
+            raise ValueError("Selected topic generation expired; choose rules again.")
+        policy = candidate(fields)
+        bridge = (await self.paths("bridge"))[0] if bridged else None
         result = await self.operate(
             DdsSpec(
                 policy,
-                artifact(arch),
+                artifact_path(self.artifact_dir),
                 self.runtime,
-                action == "preview",
+                preview,
                 True,
                 True,
                 bridge,
-                artifact(f["arch"]) if bridge else None,
+                artifact_path(self.artifact_dir, fields["arch"]) if bridge else None,
                 stable_volatile=policy.reclaim,
                 interactive_auth=bool(bridge),
             ),
             tty=bool(bridge),
         )
+        if result and result.state == "Ready":
+            self.topic_selection = ()
+            self.topic_generation = None
         if (
             result
             and result.state == "Ready"
             and action == "start"
-            and self.profile_name
+            and self.profile_name in dict(self.config.profiles)
             and await self.confirm(
                 "Save DDS rules", "Save confirmed DDS intent for the next session?"
             )
@@ -626,7 +585,6 @@ class BridgeApp(App):
             candidate = validate(Config(1, tuple(profiles.items()), self.profile_name))
             save(self.config_path, candidate)
             self.config = candidate
-            self.topic_selection = ()
 
     async def tcp(self, args: tuple[str, ...]) -> None:
         action = (
@@ -674,19 +632,14 @@ class BridgeApp(App):
                         "",
                     ),
                 ],
+                validator=forwarding_candidate,
             )
             if f:
                 path, entry = await self.paths(f["target"])
                 await self.operate(
                     MappingSpec(
                         path,
-                        ForwardSpec(
-                            f["direction"],
-                            int(f["listen"]),
-                            f["dest"],
-                            int(f["port"]),
-                            f["reverse"] == "yes",
-                        ),
+                        forwarding_candidate(f),
                         f["target"],
                         f["auth"] == "yes",
                         entry,
@@ -694,7 +647,7 @@ class BridgeApp(App):
                     tty=f["auth"] == "yes",
                 )
 
-        else:
+        elif action:
             raise ValueError("Unknown TCP action")
 
     async def internet(self, args: tuple[str, ...]) -> None:
@@ -730,20 +683,14 @@ class BridgeApp(App):
                     ("policy", "Confirmed reverse loopback policy and scope? yes", ""),
                     ("auth", "Interactive native authentication? yes/no", "no"),
                 ],
+                validator=internet_candidate,
             )
             if f:
                 path, entry = await self.paths(f["target"])
                 await self.operate(
                     InternetRequest(
                         path,
-                        InternetSpec(
-                            f["mode"],
-                            int(f["port"]),
-                            int(f["reverse"]),
-                            f["host"],
-                            f["policy"] == "yes",
-                            f["policy"] == "yes",
-                        ),
+                        internet_candidate(f),
                         f["target"],
                         f["auth"] == "yes",
                         entry,
@@ -751,7 +698,7 @@ class BridgeApp(App):
                     tty=f["auth"] == "yes",
                 )
 
-        else:
+        elif action:
             raise ValueError("Unknown Internet action")
 
     async def shell_files(self, command: str, args: tuple[str, ...]) -> None:
@@ -801,7 +748,7 @@ class BridgeApp(App):
                     path,
                     f["target"],
                     int(f["rate"]),
-                    f["trust"] == "yes",
+                    yes(f["trust"]),
                     bool(entry),
                     entry,
                 )
@@ -810,7 +757,7 @@ class BridgeApp(App):
                     path,
                     f["target"],
                     f["proxy"] or None,
-                    f["trust"] == "yes",
+                    yes(f["trust"]),
                     bool(entry),
                     entry,
                 )
@@ -837,20 +784,11 @@ class BridgeApp(App):
                     "no",
                 ),
             ],
+            validator=lambda fields: transfer_candidate(fields, direction),
         )
         if f:
             path, entry = await self.paths(f["target"])
-            spec = TransferSpec(
-                Path(f["local"]),
-                f["remote"],
-                int(f["rate"]),
-                int(f["size"]),
-                int(f["space"]),
-                f["stable"] == "yes",
-                overwrite=f["overwrite"] == "yes",
-                hardlink_confirmed=f["link"] == "yes",
-                resume=f["resume"] == "yes",
-            )
+            spec = transfer_candidate(f, direction)
             await self.operate(
                 ManagedFileRequest(
                     path, f["target"], direction, spec, f["auth"] == "yes", entry

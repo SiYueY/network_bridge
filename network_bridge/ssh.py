@@ -442,6 +442,29 @@ async def _acquire_management(
         raise
 
 
+def remove_management_work(work: Path) -> None:
+    """Remove only the private entry's fixed configuration and empty directory."""
+    info = work.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+        or any(parent.is_symlink() for parent in work.parents)
+    ):
+        raise OperationError(ErrorCode.PATH_UNSAFE, "Untrusted management directory")
+    config = work / "remote.conf"
+    if config.exists() or config.is_symlink():
+        info = config.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise OperationError(ErrorCode.PATH_UNSAFE, "Unverified owned SSH config")
+        config.unlink()
+    work.rmdir()
+
+
 async def release_management(handle: ManagementHandle) -> OpResult:
     """Terminate the actual owned master and verify the control socket is gone."""
     loop = asyncio.get_running_loop()

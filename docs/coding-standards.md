@@ -88,6 +88,14 @@ Do not add boilerplate comments or speculative abstractions.
   Never infer cleanup success from business success, leader exit or a vanished
   UI row. A late or failed startup must retain its concrete owner until actual
   withdrawal is confirmed.
+- One owner completes each withdrawal. Concurrent stop/disconnect callers join
+  that task; canceling a waiter does not cancel resource cleanup. Transfer a
+  prepared management handle before awaiting the next owner. A finite task
+  publishes its final result only after its owned transport is retired.
+- Treat file publication, content verification and transport/stage cleanup as
+  independent facts. Do not report a committed file as uncommitted when a
+  cancellation or diagnostic failure occurs after its publication point.
+  Preserve uncertain stages and their evidence; never retry an unknown commit.
 - Validate actual destination and the content of a pinned SSH configuration,
   not just the Host descriptor. Use one static validation rule at configuration
   and runtime boundaries, then add separately observed dynamic facts.

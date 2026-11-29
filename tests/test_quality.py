@@ -11,9 +11,11 @@ from unittest.mock import AsyncMock, patch
 
 from network_bridge.config import validate
 from network_bridge.diagnostics import configure_logging
+from network_bridge.files import TransferSpec, run_managed_transfer
 from network_bridge.model import (
     Cleanup,
     Config,
+    DdsIntent,
     ErrorCode,
     Host,
     OperationError,
@@ -22,10 +24,12 @@ from network_bridge.model import (
     Range,
     Remote,
     TcpIntent,
+    TopicRule,
 )
 from network_bridge.process import spawn, terminate
 from network_bridge.session import (
     Confirmation,
+    LocalShellRequest,
     MappingSpec,
     PreparedOperation,
     Session,
@@ -33,7 +37,12 @@ from network_bridge.session import (
 from network_bridge.ssh import build_argv, write_config
 from network_bridge.tcp import ForwardSpec
 from network_bridge.tui.commands import parse
-from network_bridge.tui.screens import profile_candidate, profile_fields
+from network_bridge.tui.screens import (
+    dds_candidate,
+    dds_fields,
+    profile_candidate,
+    profile_fields,
+)
 
 
 class QualityTests(unittest.IsolatedAsyncioTestCase):
@@ -191,6 +200,206 @@ class QualityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.session.snapshot().units), 1)
         self.assertEqual((await self.session.disconnect()).cleanup, Cleanup.CONFIRMED)
 
+    async def test_concurrent_stop_survives_waiter_cancellation(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def stop():
+            entered.set()
+            await release.wait()
+            return OpResult("Stopped")
+
+        owner = SimpleNamespace(
+            child=SimpleNamespace(
+                process=SimpleNamespace(returncode=None), output_failed=False
+            ),
+            stop=AsyncMock(side_effect=stop),
+        )
+        prepared = await self.session.prepare(self.spec)
+        with patch("network_bridge.session.start_forward", return_value=owner):
+            result = await self.session.start(
+                prepared.request_id,
+                Confirmation(prepared.request_id, prepared.session_id, prepared.scope),
+            )
+        first = asyncio.create_task(self.session.stop(result.unit_id))
+        await asyncio.wait_for(entered.wait(), 2)
+        second = asyncio.create_task(self.session.stop(result.unit_id))
+        await asyncio.sleep(0)
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        self.assertEqual(self.session.snapshot().units[0].state, "Stopping")
+        self.assertEqual(
+            (await self.session.prepare(self.spec)).error_code, ErrorCode.BUSY
+        )
+        release.set()
+        self.assertEqual((await asyncio.wait_for(second, 2)).cleanup, Cleanup.CONFIRMED)
+        owner.stop.assert_awaited_once()
+        self.assertFalse(self.session.snapshot().pending)
+
+    async def test_repeated_start_waiter_cancel_keeps_late_owner(self):
+        entered, release, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def stop():
+            stopped.set()
+            return OpResult("Stopped")
+
+        owner = SimpleNamespace(
+            child=SimpleNamespace(
+                process=SimpleNamespace(returncode=None), output_failed=False
+            ),
+            stop=AsyncMock(side_effect=stop),
+        )
+
+        async def start(*_args):
+            entered.set()
+            await release.wait()
+            return owner
+
+        prepared = await self.session.prepare(self.spec)
+        with patch("network_bridge.session.start_forward", side_effect=start):
+            waiter = asyncio.create_task(
+                self.session.start(
+                    prepared.request_id,
+                    Confirmation(
+                        prepared.request_id, prepared.session_id, prepared.scope
+                    ),
+                )
+            )
+            await asyncio.wait_for(entered.wait(), 2)
+            waiter.cancel()
+            await asyncio.sleep(0)
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+            self.assertEqual(
+                (await self.session.prepare(self.spec)).error_code, ErrorCode.BUSY
+            )
+            release.set()
+            await asyncio.wait_for(stopped.wait(), 2)
+            self.assertEqual(
+                (await asyncio.wait_for(self.session.disconnect(), 2)).cleanup,
+                Cleanup.CONFIRMED,
+            )
+            owner.stop.assert_awaited_once()
+            self.assertFalse(self.session.snapshot().units)
+
+    async def test_disconnect_waiter_cancellation_does_not_reopen_session(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def stop():
+            entered.set()
+            await release.wait()
+            return OpResult("Stopped")
+
+        owner = SimpleNamespace(
+            child=SimpleNamespace(
+                process=SimpleNamespace(returncode=None), output_failed=False
+            ),
+            stop=AsyncMock(side_effect=stop),
+        )
+        prepared = await self.session.prepare(self.spec)
+        with patch("network_bridge.session.start_forward", return_value=owner):
+            await self.session.start(
+                prepared.request_id,
+                Confirmation(prepared.request_id, prepared.session_id, prepared.scope),
+            )
+        first = asyncio.create_task(self.session.disconnect())
+        await asyncio.wait_for(entered.wait(), 2)
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        self.assertEqual(self.session.snapshot().state, "Stopping")
+        self.assertEqual(
+            (await self.session.prepare(self.spec)).error_code, ErrorCode.BUSY
+        )
+        second = asyncio.create_task(self.session.disconnect())
+        release.set()
+        self.assertEqual((await asyncio.wait_for(second, 2)).cleanup, Cleanup.CONFIRMED)
+        owner.stop.assert_awaited_once()
+        self.assertEqual(self.session.snapshot().state, "Idle")
+
+    async def test_repeated_task_waiter_cancel_keeps_finalizer(self):
+        entered, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def execute(*_args):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cleaning.set()
+                await release.wait()
+                return OpResult("Canceled", error_code=ErrorCode.CANCELED)
+
+        prepared = await self.session.prepare(LocalShellRequest(Path("/bin/sh")))
+        with patch.object(self.session, "_execute_task", execute):
+            waiter = asyncio.create_task(
+                self.session.start(
+                    prepared.request_id,
+                    Confirmation(
+                        prepared.request_id, prepared.session_id, prepared.scope
+                    ),
+                )
+            )
+            await asyncio.wait_for(entered.wait(), 2)
+            uid = self.session.snapshot().units[0].unit_id
+            waiter.cancel()
+            await asyncio.wait_for(cleaning.wait(), 2)
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+            stopping = asyncio.create_task(self.session.stop(uid))
+            release.set()
+            self.assertEqual(
+                (await asyncio.wait_for(stopping, 2)).error_code, ErrorCode.CANCELED
+            )
+            self.assertFalse(self.session.snapshot().units)
+            self.assertFalse(self.session.snapshot().pending)
+
+    async def test_transport_cancel_after_commit_preserves_result(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        spec = TransferSpec(
+            self.root / "source",
+            "/tmp/target",
+            4096,
+            1,
+            10,
+            True,
+            hardlink_confirmed=True,
+        )
+
+        async def close(_owner):
+            entered.set()
+            await release.wait()
+            return OpResult("Stopped")
+
+        owner = SimpleNamespace(path=self.path)
+        committed = OpResult("Committed", commit="committed", verification="verified")
+        with (
+            patch("network_bridge.files.acquire_management", return_value=owner),
+            patch("network_bridge.files.upload", return_value=committed),
+            patch("network_bridge.files.release_management", side_effect=close),
+        ):
+            waiter = asyncio.create_task(
+                run_managed_transfer(
+                    self.path,
+                    spec,
+                    "upload",
+                    journal=SimpleNamespace(),
+                    unit_id="fixture",
+                    resume_slot=None,
+                    terminal=None,
+                )
+            )
+            await asyncio.wait_for(entered.wait(), 2)
+            waiter.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            result, cleanup = await asyncio.wait_for(waiter, 2)
+        self.assertEqual(result.commit, "committed")
+        self.assertEqual(result.verification, "verified")
+        self.assertEqual(cleanup, Cleanup.CONFIRMED)
+        self.assertFalse(list(self.root.glob("file-*")))
+
 
 class BoundaryTests(unittest.TestCase):
     def test_static_scope_and_command_contract(self):
@@ -227,6 +436,23 @@ class BoundaryTests(unittest.TestCase):
         fields["port"] = "invalid"
         with self.assertRaises(ValueError):
             profile_candidate(config, profile, fields)
+
+    def test_dds_filter_edit_preserves_both_rule_sets(self):
+        policy = DdsIntent(
+            90,
+            "127.0.0.1",
+            filtering="allowlist",
+            allowlist=(TopicRule("rt/*"),),
+            blocklist=(TopicRule("rt/unsafe"),),
+        )
+        fields = {key: value for key, _, value in dds_fields(policy, False)}
+        fields["isolated"] = "yes"
+        self.assertEqual(
+            dds_candidate(policy, fields, preview=False, bridged=False), policy
+        )
+        fields["filter"] = "all"
+        with self.assertRaises(OperationError):
+            dds_candidate(policy, fields, preview=False, bridged=False)
 
     def test_private_bounded_diagnostics(self):
         with tempfile.TemporaryDirectory() as temp:

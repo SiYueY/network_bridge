@@ -217,10 +217,8 @@ async def _interactive_forward(
         raise
 
 
-async def start_forward(
-    path: SshPath, spec: ForwardSpec, terminal: Terminal | None = None
-) -> Forward:
-    """Open a dedicated transport for an explicitly authorized forward."""
+def validate_forward(spec: ForwardSpec) -> str:
+    """Validate static forwarding intent without querying or creating resources."""
     if (
         spec.direction not in {"local", "reverse"}
         or type(spec.listen_port) is not int
@@ -235,13 +233,21 @@ async def start_forward(
         raise OperationError(
             ErrorCode.INVALID_SCOPE, "Invalid destination IPv4 address"
         ) from exc
-    if path.control is not None:
-        raise OperationError(
-            ErrorCode.INVALID_SCOPE, "Forward requires independent transport"
-        )
     if spec.direction == "reverse" and not spec.reverse_policy_confirmed:
         raise OperationError(
             ErrorCode.POLICY_UNVERIFIED, "Reverse policy is not confirmed"
+        )
+    return address
+
+
+async def start_forward(
+    path: SshPath, spec: ForwardSpec, terminal: Terminal | None = None
+) -> Forward:
+    """Open a dedicated transport for an explicitly authorized forward."""
+    address = validate_forward(spec)
+    if path.control is not None:
+        raise OperationError(
+            ErrorCode.INVALID_SCOPE, "Forward requires independent transport"
         )
     if terminal is not None:
         return await _interactive_forward(path, spec, terminal)

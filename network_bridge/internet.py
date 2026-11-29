@@ -95,10 +95,8 @@ async def _local_listener(port: int, group: int | None = None) -> bool:
     return True
 
 
-async def start_internet(
-    path: SshPath, spec: InternetSpec, terminal: Terminal | None = None
-) -> InternetAccess:
-    """Start one explicitly authorized HTTP endpoint; never manage external proxies."""
+def validate_internet(spec: InternetSpec) -> str:
+    """Validate explicit loopback proxy and reverse forwarding intent."""
     if (
         not spec.scope_confirmed
         or not spec.reverse_policy_confirmed
@@ -117,14 +115,20 @@ async def start_internet(
         raise OperationError(
             ErrorCode.INVALID_SCOPE, "Invalid destination IPv4 address"
         ) from exc
+    if spec.mode == "direct" and address != "127.0.0.1":
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Owned proxy must bind loopback")
+    return address
+
+
+async def start_internet(
+    path: SshPath, spec: InternetSpec, terminal: Terminal | None = None
+) -> InternetAccess:
+    """Start one explicitly authorized HTTP endpoint; never manage external proxies."""
+    address = validate_internet(spec)
     proxy = None
     loop = asyncio.get_running_loop()
     try:
         if spec.mode == "direct":
-            if address != "127.0.0.1":
-                raise OperationError(
-                    ErrorCode.INVALID_SCOPE, "Owned proxy must bind loopback"
-                )
             if await _local_listener(spec.local_port):
                 raise OperationError(ErrorCode.PORT_IN_USE, "Proxy port already in use")
             try:

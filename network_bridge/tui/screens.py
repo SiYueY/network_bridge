@@ -4,6 +4,7 @@ import shlex
 from collections.abc import Callable
 from dataclasses import replace
 from ipaddress import IPv4Address
+from pathlib import Path
 
 from rich.text import Text
 from textual.app import ComposeResult
@@ -11,9 +12,20 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, SelectionList, Static
 
-from network_bridge.config import validate
-from network_bridge.model import Config, Host, OperationError, Profile, Remote
+from network_bridge.config import validate, validate_dds
+from network_bridge.files import TransferSpec, validate_transfer
+from network_bridge.internet import InternetSpec, validate_internet
+from network_bridge.model import (
+    Config,
+    DdsIntent,
+    Host,
+    OperationError,
+    Profile,
+    Remote,
+    TopicRule,
+)
 from network_bridge.session import UnitSnapshot
+from network_bridge.tcp import ForwardSpec, validate_forward
 
 
 class Form(ModalScreen[dict[str, str] | None]):
@@ -286,3 +298,163 @@ def profile_candidate(
     profiles = dict(config.profiles)
     profiles[fields["name"]] = profile
     return validate(Config(1, tuple(profiles.items()), fields["name"]))
+
+
+def choice(value: str, *allowed: str) -> str:
+    """Validate a displayed finite choice without interpreting arbitrary strings."""
+    if value not in allowed:
+        raise ValueError("Choose " + " / ".join(allowed))
+    return value
+
+
+def yes(value: str) -> bool:
+    return choice(value, "yes", "no") == "yes"
+
+
+def _rule_text(rules: tuple[TopicRule, ...]) -> str:
+    return "; ".join(
+        shlex.join([rule.name] + ([rule.type] if rule.type else [])) for rule in rules
+    )
+
+
+def _rules(text: str) -> tuple[TopicRule, ...]:
+    result = []
+    for row in text.split(";"):
+        words = shlex.split(row)
+        if not words:
+            continue
+        if len(words) > 2:
+            raise ValueError("Each rule needs a raw topic and optional type.")
+        result.append(TopicRule(*words))
+    return tuple(result)
+
+
+def dds_fields(policy: DdsIntent | None, bridged: bool) -> list[tuple[str, str, str]]:
+    """Expose both native filter sets; editing may not silently remove exclusions."""
+    return [
+        ("domain", "LAN Domain", str(policy.lan_domain) if policy else ""),
+        ("lan", "LAN interface IPv4", policy.lan_interface if policy else ""),
+        (
+            "loopback",
+            "Loopback Domain",
+            str(policy.loopback_domain) if policy else "42",
+        ),
+        *(
+            (
+                [
+                    (
+                        "bwan",
+                        "Bridge WAN IPv4",
+                        (policy.bridge_wan_ip or "") if policy else "",
+                    ),
+                    (
+                        "lwan",
+                        "Local WAN IPv4",
+                        (policy.local_wan_ip or "") if policy else "",
+                    ),
+                    ("arch", "Bridge architecture: amd64 / arm64", ""),
+                ]
+            )
+            if bridged
+            else []
+        ),
+        (
+            "filter",
+            "Filtering: all / allowlist / blocklist",
+            policy.filtering if policy else "",
+        ),
+        (
+            "rules",
+            "Allow rules: raw topic [type]; separate by ;",
+            _rule_text(policy.allowlist) if policy else "",
+        ),
+        (
+            "blocked",
+            "Block rules: raw topic [type]; separate by ;",
+            _rule_text(policy.blocklist) if policy else "",
+        ),
+        ("trigger", "reader / any", policy.trigger if policy else "reader"),
+        (
+            "reclaim",
+            "Enable reclaim only for confirmed stable VOLATILE exact rules? yes/no",
+            "no",
+        ),
+        ("isolated", "Confirmed isolated source and traffic budget? type yes", ""),
+    ]
+
+
+def dds_candidate(
+    previous: DdsIntent | None, fields: dict[str, str], *, preview: bool, bridged: bool
+) -> DdsIntent:
+    """Convert the UI's edited intent, preserving untouched DDS QoS and limits."""
+    if fields["isolated"] != "yes":
+        raise ValueError("Isolation and traffic budget must be confirmed.")
+    mode = fields["filter"] or ("all" if preview else "")
+    choice(mode, "all", "allowlist", "blocklist")
+    if bridged:
+        choice(fields["arch"], "amd64", "arm64")
+    policy = replace(
+        previous or DdsIntent(int(fields["domain"]), fields["lan"]),
+        lan_domain=int(fields["domain"]),
+        lan_interface=fields["lan"],
+        loopback_domain=int(fields["loopback"]),
+        bridge_wan_ip=(fields["bwan"] or None)
+        if bridged
+        else (previous.bridge_wan_ip if previous else None),
+        local_wan_ip=(fields["lwan"] or None)
+        if bridged
+        else (previous.local_wan_ip if previous else None),
+        filtering=mode,
+        allowlist=_rules(fields["rules"]),
+        blocklist=_rules(fields["blocked"]),
+        trigger=fields["trigger"],
+        reclaim=not preview and yes(fields["reclaim"]),
+    )
+    validate_dds(policy)
+    return policy
+
+
+def forwarding_candidate(fields: dict[str, str]) -> ForwardSpec:
+    yes(fields["auth"])
+    spec = ForwardSpec(
+        fields["direction"],
+        int(fields["listen"]),
+        fields["dest"],
+        int(fields["port"]),
+        fields["reverse"] == "yes",
+    )
+    validate_forward(spec)
+    return spec
+
+
+def internet_candidate(fields: dict[str, str]) -> InternetSpec:
+    yes(fields["auth"])
+    confirmed = fields["policy"] == "yes"
+    spec = InternetSpec(
+        fields["mode"],
+        int(fields["port"]),
+        int(fields["reverse"]),
+        fields["host"],
+        confirmed,
+        confirmed,
+    )
+    validate_internet(spec)
+    return spec
+
+
+def transfer_candidate(fields: dict[str, str], direction: str) -> TransferSpec:
+    """Convert form input and reuse the backend's static intent contract."""
+    yes(fields["auth"])
+    spec = TransferSpec(
+        Path(fields["local"]),
+        fields["remote"],
+        int(fields["rate"]),
+        int(fields["size"]),
+        int(fields["space"]),
+        fields["stable"] == "yes",
+        overwrite=yes(fields["overwrite"]),
+        hardlink_confirmed=fields["link"] == "yes",
+        resume=yes(fields["resume"]),
+    )
+    validate_transfer(spec, direction)
+    return spec

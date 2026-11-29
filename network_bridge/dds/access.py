@@ -32,6 +32,19 @@ _ARTIFACTS = {
 }
 
 
+def artifact_path(directory: Path, machine: str | None = None) -> Path:
+    """Select the pinned artifact for a local machine or explicit Bridge architecture."""
+    machine = platform.machine() if machine is None else machine
+    candidate = _ARTIFACTS.get(
+        {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    )
+    if candidate is None:
+        raise OperationError(
+            ErrorCode.UNSUPPORTED_PLATFORM, "Unsupported Router architecture"
+        )
+    return directory / candidate[0]
+
+
 def verify_artifact(path: Path, machine: str) -> str:
     """Check the fixed, previously recorded candidate, not an arbitrary binary."""
     candidate = _ARTIFACTS.get(machine)
