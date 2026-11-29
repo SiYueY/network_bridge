@@ -6,7 +6,13 @@ import re
 from dataclasses import dataclass
 from ipaddress import IPv4Address
 
-from network_bridge.model import Cleanup, ErrorCode, OperationError, OpResult
+from network_bridge.model import (
+    Cleanup,
+    ErrorCode,
+    OperationError,
+    OpResult,
+    StartupCleanupError,
+)
 from network_bridge.process import Child, CommandResult, run
 from network_bridge.ssh import (
     SSH,
@@ -15,6 +21,7 @@ from network_bridge.ssh import (
     acquire_management,
     release_management,
     run_checked,
+    verify_pinned_config,
 )
 from network_bridge.terminal import Terminal
 
@@ -138,6 +145,7 @@ async def _listening(path: SshPath, spec: ForwardSpec, pid: int | None = None) -
 async def _forward_control(
     master: SshPath, spec: ForwardSpec, action: str
 ) -> CommandResult:
+    verify_pinned_config(master)
     option = "-L" if spec.direction == "local" else "-R"
     mapping = f"127.0.0.1:{spec.listen_port}:{IPv4Address(spec.destination_host)}:{spec.destination_port}"
     return await run(
@@ -190,9 +198,12 @@ async def _open_forward(
             )
         return handle
     except BaseException:
-        result = await handle.stop()
+        try:
+            result = await handle.stop()
+        except Exception as exc:
+            raise StartupCleanupError(handle) from exc
         if result.cleanup is not Cleanup.CONFIRMED:
-            raise OperationError(ErrorCode.CLEANUP_PENDING, result.message) from None
+            raise StartupCleanupError(handle) from None
         raise
 
 

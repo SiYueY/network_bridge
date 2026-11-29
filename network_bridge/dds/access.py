@@ -15,7 +15,14 @@ from pathlib import Path
 
 from network_bridge.dds.configuration import generate_configs
 from network_bridge.dds.discovery import Directory
-from network_bridge.model import Cleanup, DdsIntent, ErrorCode, OperationError, OpResult
+from network_bridge.model import (
+    Cleanup,
+    DdsIntent,
+    ErrorCode,
+    OperationError,
+    OpResult,
+    StartupCleanupError,
+)
 from network_bridge.network import addresses
 from network_bridge.process import Child, run, spawn, terminate
 from network_bridge.recovery import RiskJournal, atomic_private_write, private_directory
@@ -364,19 +371,12 @@ async def start_local_config(
         )
     except BaseException:
         if child is not None:
-            result = await DirectAccess(
-                child,
-                directory,
-                work,
-                preview,
-                journal=journal if recorded else None,
-                unit_id=unit_id,
-            ).stop()
+            try:
+                result = await handle.stop()
+            except Exception as exc:
+                raise StartupCleanupError(handle) from exc
             if result.cleanup is not Cleanup.CONFIRMED:
-                raise OperationError(
-                    ErrorCode.CLEANUP_PENDING,
-                    "Router cleanup not confirmed: " + str(work),
-                ) from None
+                raise StartupCleanupError(handle) from None
         else:
             _clean_work(work)
             if recorded:

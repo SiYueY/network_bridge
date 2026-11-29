@@ -9,6 +9,7 @@ import shlex
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 from network_bridge.dds.access import (
     DirectAccess,
@@ -18,7 +19,14 @@ from network_bridge.dds.access import (
 )
 from network_bridge.dds.configuration import generate_configs
 from network_bridge.dds.discovery import Directory, volatile_scope
-from network_bridge.model import Cleanup, DdsIntent, ErrorCode, OperationError, OpResult
+from network_bridge.model import (
+    Cleanup,
+    DdsIntent,
+    ErrorCode,
+    OperationError,
+    OpResult,
+    StartupCleanupError,
+)
 from network_bridge.network import (
     InterfaceAddress,
     addresses,
@@ -133,23 +141,23 @@ async def inspect_bridge_artifact(path: SshPath, artifact: Path) -> tuple[str, s
 
 
 async def _deploy(
-    path: SshPath, artifact: Path, configuration: str, runtime: Path
-) -> str:
+    path: SshPath, artifact: Path, configuration: str, runtime: Path, work: str
+) -> None:
     """Upload only fixed files into a freshly created remote private directory."""
     arch = (await _remote(path, "/usr/bin/uname", "-m")).decode().strip()
     digest = await asyncio.to_thread(verify_artifact, artifact, arch)
-    try:
-        raw = await _remote(path, "/usr/bin/mktemp", "-d", "/tmp/nb-XXXXXXXXXX")
-    except (OperationError, asyncio.CancelledError) as exc:
-        # A lost response does not prove that mktemp failed to create a directory.
+    if not re.fullmatch(r"/tmp/nb-[0-9a-f]{32}", work):
         raise OperationError(
-            ErrorCode.CLEANUP_PENDING, "Remote staging creation unconfirmed"
-        ) from exc
-    work = raw.decode().strip()
-    if not re.fullmatch(r"/tmp/nb-[A-Za-z0-9]+", work):
-        raise OperationError(
-            ErrorCode.CLEANUP_PENDING, "Remote staging identity unknown"
+            ErrorCode.PATH_UNSAFE, "Invalid private deployment identity"
         )
+    try:
+        await _remote(path, "/usr/bin/mkdir", "-m", "700", "--", work)
+    except (OperationError, asyncio.CancelledError) as exc:
+        # A lost response does not prove mkdir failed. The exact intent path
+        # is recorded beforehand, but is not authority to delete it.
+        raise OperationError(
+            ErrorCode.CLEANUP_PENDING, "Remote staging creation unconfirmed: " + work
+        ) from exc
     try:
         with tempfile.TemporaryDirectory(prefix="deploy-", dir=runtime) as temp:
             config = Path(temp) / "router.yaml"
@@ -184,7 +192,6 @@ async def _deploy(
                 raise OperationError(
                     ErrorCode.ARTIFACT_INVALID, "Remote deployment digest mismatch"
                 )
-        return work
     except BaseException as exc:
         if isinstance(exc, OperationError) and exc.code is ErrorCode.CLEANUP_PENDING:
             raise OperationError(
@@ -251,8 +258,16 @@ class BridgedAccess:
             return OpResult("Stopped")
         pending = False
         if self.local is not None:
-            result = await self.local.stop()
-            pending = result.cleanup is not Cleanup.CONFIRMED
+            try:
+                result = await self.local.stop()
+                pending = result.cleanup is not Cleanup.CONFIRMED
+                if not pending:
+                    self.local = None
+            except Exception as exc:
+                logger.warning(
+                    "Local Router cleanup unconfirmed: %s", type(exc).__name__
+                )
+                pending = True
         self.heartbeat.cancel()
         await asyncio.gather(self.heartbeat, return_exceptions=True)
         loop = asyncio.get_running_loop()
@@ -330,6 +345,17 @@ async def start_bridged(
         raise OperationError(ErrorCode.INVALID_SCOPE, "Missing Bridge config")
     await inspect_dds_path(policy, preview, path)
     private_directory(runtime)
+    work = "/tmp/nb-" + uuid4().hex
+    boot_before = (
+        (await _remote(path, "/usr/bin/cat", "/proc/sys/kernel/random/boot_id"))
+        .decode()
+        .strip()
+    )
+    deployment = {
+        "work": work,
+        "boot_id": boot_before,
+        "config_sha256": hashlib.sha256(config.encode()).hexdigest(),
+    }
     if journal is not None:
         if path.host_key is None:
             raise OperationError(
@@ -338,24 +364,22 @@ async def start_bridged(
         journal.begin(
             unit_id,
             "remote_router",
-            {"config_sha256": hashlib.sha256(config.encode()).hexdigest()},
+            deployment,
             path.host_key,
         )
     try:
-        work = await _deploy(path, bridge_artifact, config, runtime)
+        await _deploy(path, bridge_artifact, config, runtime, work)
     except OperationError as exc:
         if journal is not None and exc.code is not ErrorCode.CLEANUP_PENDING:
             journal.finish(unit_id, "remote_router")
         raise
     if journal is not None:
-        journal.owned(
-            unit_id,
-            "remote_router",
-            {
-                "work": work,
-                "config_sha256": hashlib.sha256(config.encode()).hexdigest(),
-            },
-        )
+        try:
+            journal.owned(unit_id, "remote_router", deployment)
+        except (OSError, OperationError) as exc:
+            raise OperationError(
+                ErrorCode.CLEANUP_PENDING, "Remote staging retained: " + work
+            ) from exc
     directory = Directory(
         work,
         frozenset(
@@ -394,7 +418,7 @@ async def start_bridged(
                 boot = await _remote(
                     path, "/usr/bin/cat", "/proc/sys/kernel/random/boot_id"
                 )
-                if boot.strip() != owner[3]:
+                if boot.strip() != owner[3] or boot.strip().decode() != boot_before:
                     raise OperationError(ErrorCode.IDENTITY_MISMATCH, "Bridge rebooted")
                 ps = await _remote(path, "/usr/bin/ps", "-eo", "pid=,pgid=")
                 pids = {
@@ -436,10 +460,17 @@ async def start_bridged(
                 unit_id=unit_id,
             )
         return access
-    except BaseException:
-        result = await access.stop()
+    except BaseException as exc:
+        if isinstance(exc, StartupCleanupError):
+            access.local = exc.owner
+        try:
+            result = await access.stop()
+        except Exception as cleanup:
+            raise StartupCleanupError(access) from cleanup
         if result.cleanup is not Cleanup.CONFIRMED:
+            raise StartupCleanupError(access) from exc
+        if isinstance(exc, StartupCleanupError):
             raise OperationError(
-                ErrorCode.CLEANUP_PENDING, "Bridge cleanup not confirmed: " + work
-            ) from None
+                ErrorCode.START_FAILED, "Local Router startup failed"
+            ) from exc
         raise

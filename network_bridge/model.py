@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 
 class ErrorCode(str, Enum):
@@ -52,6 +52,25 @@ class OperationError(Exception):
         super().__init__(message)
         self.code = code
         self.phase = phase
+
+
+if TYPE_CHECKING:
+    from network_bridge.dds.access import DirectAccess
+    from network_bridge.dds.bridge import BridgedAccess
+    from network_bridge.internet import InternetAccess
+    from network_bridge.tcp import Forward
+
+
+class StartupCleanupError(OperationError):
+    """A failed native startup still has a concrete owner for withdrawal."""
+
+    def __init__(
+        self, owner: "DirectAccess | BridgedAccess | Forward | InternetAccess"
+    ) -> None:
+        super().__init__(
+            ErrorCode.CLEANUP_PENDING, "Native startup withdrawal unconfirmed"
+        )
+        self.owner = owner
 
 
 OperationState = Literal[

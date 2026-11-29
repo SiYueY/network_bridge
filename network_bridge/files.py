@@ -8,7 +8,7 @@ import re
 import shutil
 import stat
 import tempfile
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
@@ -415,6 +415,25 @@ def _failure(
     )
 
 
+def _stage_record(
+    direction: str,
+    stage: str,
+    target: str,
+    commit: CommitState,
+    directory: tuple[int, int] | None = None,
+) -> dict[str, object]:
+    """Persist the same stage identity across publication boundaries."""
+    record: dict[str, object] = {
+        "direction": direction,
+        "stage": stage,
+        "target": target,
+        "commit": commit,
+    }
+    if directory is not None:
+        record["directory"] = directory
+    return record
+
+
 async def upload(
     path: SshPath,
     spec: TransferSpec,
@@ -464,12 +483,7 @@ async def upload(
         journal.begin(
             unit_id,
             "managed_stage",
-            {
-                "direction": "upload",
-                "stage": stage_dir,
-                "target": spec.target_path,
-                "commit": commit,
-            },
+            _stage_record("upload", stage_dir, spec.target_path, commit),
             path.host_key,
         )
 
@@ -478,12 +492,7 @@ async def upload(
             journal.owned(
                 unit_id,
                 "managed_stage",
-                {
-                    "direction": "upload",
-                    "stage": stage_dir,
-                    "target": spec.target_path,
-                    "commit": commit,
-                },
+                _stage_record("upload", stage_dir, spec.target_path, commit),
             )
 
     error = None
@@ -688,25 +697,16 @@ async def download(
             journal.begin(
                 unit_id,
                 "managed_stage",
-                {
-                    "direction": "download",
-                    "stage": str(temp),
-                    "target": str(target),
-                    "commit": commit,
-                },
+                _stage_record("download", str(temp), str(target), commit),
                 path.host_key,
             )
             recorded = True
             journal.owned(
                 unit_id,
                 "managed_stage",
-                {
-                    "direction": "download",
-                    "stage": str(temp),
-                    "target": str(target),
-                    "commit": commit,
-                    "directory": directory_identity,
-                },
+                _stage_record(
+                    "download", str(temp), str(target), commit, directory_identity
+                ),
             )
         except (OperationError, OSError) as exc:
             try:
@@ -725,8 +725,8 @@ async def download(
     if partial:
         resume_slot.partial = None
     native_pending = False
-    retained = False
-    result = None
+    retained: tuple[str, ...] = ()
+    error = None
     stage, check = temp / "stage", temp / "check"
     try:
         if partial:
@@ -751,7 +751,6 @@ async def download(
         if a != b:
             verification = "mismatch"
             raise OperationError(ErrorCode.VERIFY_FAILED, "Remote observations differ")
-        verification = "verified"
         if asyncio.get_running_loop().time() >= deadline:
             raise OperationError(
                 ErrorCode.TIMEOUT, "Transfer verification exceeded its time budget"
@@ -765,13 +764,9 @@ async def download(
             journal.owned(
                 unit_id,
                 "managed_stage",
-                {
-                    "direction": "download",
-                    "stage": str(temp),
-                    "target": str(target),
-                    "commit": "unknown",
-                    "directory": directory_identity,
-                },
+                _stage_record(
+                    "download", str(temp), str(target), "unknown", directory_identity
+                ),
             )
         if spec.overwrite:
             os.replace(stage, target)
@@ -783,13 +778,9 @@ async def download(
             journal.owned(
                 unit_id,
                 "managed_stage",
-                {
-                    "direction": "download",
-                    "stage": str(temp),
-                    "target": str(target),
-                    "commit": commit,
-                    "directory": directory_identity,
-                },
+                _stage_record(
+                    "download", str(temp), str(target), commit, directory_identity
+                ),
             )
         _sync_published_file(target)
         final, _ = await _observe(target, spec.expected_size)
@@ -797,23 +788,12 @@ async def download(
         if verification == "mismatch":
             raise OperationError(ErrorCode.VERIFY_FAILED, "Committed content mismatch")
     except OSError as exc:
-        result = _failure(
-            OperationError(ErrorCode.PATH_UNSAFE, str(exc)),
-            commit,
-            verification,
-            Cleanup.CONFIRMED,
-        )
+        error = OperationError(ErrorCode.PATH_UNSAFE, str(exc))
     except OperationError as exc:
+        error = exc
         native_pending = exc.code is ErrorCode.CLEANUP_PENDING
-        cleanup = Cleanup.PENDING if native_pending else Cleanup.CONFIRMED
-        result = _failure(
-            exc,
-            commit,
-            verification,
-            cleanup,
-            (str(temp),) if native_pending else (),
-        )
     except asyncio.CancelledError:
+        error = OperationError(ErrorCode.CANCELED, "Download canceled")
         if spec.resume and commit == "not_committed" and stage.exists():
             resume_slot.partial = PartialTransfer(
                 "download",
@@ -824,26 +804,15 @@ async def download(
                 local_directory=directory_identity,
                 previous=previous,
             )
-            retained = True
-        result = _failure(
-            OperationError(ErrorCode.CANCELED, "Download canceled"),
-            commit,
-            verification,
-            Cleanup.PENDING if retained else Cleanup.CONFIRMED,
-            (str(temp),) if retained else (),
-        )
+            retained = (str(temp),)
     except Exception as exc:
         logger.error("Download execution failed: %s", type(exc).__name__)
         native_pending = True
-        result = _failure(
-            OperationError(ErrorCode.INTERNAL_ERROR, "Unexpected download failure"),
-            commit,
-            verification,
-            Cleanup.PENDING,
-            (str(temp),),
-        )
+        error = OperationError(ErrorCode.INTERNAL_ERROR, "Unexpected download failure")
     finally:
-        if not native_pending and not retained:
+        if native_pending:
+            retained = (str(temp),)
+        elif not retained:
             try:
                 _remove_local_stage(temp, directory_identity)
                 if journal is not None:
@@ -852,13 +821,17 @@ async def download(
                 logger.warning(
                     "Local stage cleanup unconfirmed: %s", type(exc).__name__
                 )
-                result = replace(
-                    result
-                    or OpResult("Committed", commit=commit, verification=verification),
-                    cleanup=Cleanup.PENDING,
-                    retained_artifacts=(str(temp),),
-                )
-    return result or OpResult("Committed", commit=commit, verification=verification)
+                retained = (str(temp),)
+    cleanup = Cleanup.PENDING if retained else Cleanup.CONFIRMED
+    if error is not None:
+        return _failure(error, commit, verification, cleanup, retained)
+    return OpResult(
+        "Committed",
+        commit=commit,
+        verification=verification,
+        cleanup=cleanup,
+        retained_artifacts=retained,
+    )
 
 
 async def discard_partial(
@@ -877,9 +850,9 @@ async def discard_partial(
     else:
         directory = Path(partial.stage_dir)
         _remove_local_stage(directory, partial.local_directory)
+    slot.partial = None
     if journal is not None:
         journal.finish(partial.unit_id, "managed_stage")
-    slot.partial = None
 
 
 async def _close_entries(

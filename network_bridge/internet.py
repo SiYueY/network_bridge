@@ -10,9 +10,15 @@ from importlib.metadata import PackageNotFoundError, version
 from ipaddress import IPv4Address
 from pathlib import Path
 
-from network_bridge.model import Cleanup, ErrorCode, OperationError, OpResult
+from network_bridge.model import (
+    Cleanup,
+    ErrorCode,
+    OperationError,
+    OpResult,
+    StartupCleanupError,
+)
 from network_bridge.process import Child, run, spawn, terminate
-from network_bridge.ssh import SshPath
+from network_bridge.ssh import ManagementCleanupError, SshPath
 from network_bridge.tcp import Forward, ForwardSpec, start_forward
 from network_bridge.terminal import Terminal
 
@@ -35,20 +41,32 @@ class InternetSpec:
 class InternetAccess:
     """Own the reverse transport and only an internally created proxy."""
 
-    reverse: Forward
+    reverse: Forward | None
     proxy: Child | None
 
     @property
-    def uri(self) -> str:
-        return f"http://127.0.0.1:{self.reverse.spec.listen_port}"
+    def uri(self) -> str | None:
+        return (
+            f"http://127.0.0.1:{self.reverse.spec.listen_port}"
+            if self.reverse
+            else None
+        )
 
     def is_alive(self) -> bool:
-        return self.reverse.is_alive() and (self.proxy is None or self.proxy.is_alive())
+        return (
+            self.reverse is not None
+            and self.reverse.is_alive()
+            and (self.proxy is None or self.proxy.is_alive())
+        )
 
     async def stop(self) -> OpResult:
         """Stop incoming access first, then only the proxy we created."""
         try:
-            reverse = await self.reverse.stop()
+            reverse = (
+                await self.reverse.stop()
+                if self.reverse is not None
+                else OpResult("Stopped")
+            )
         except Exception as exc:
             logger.error(
                 "Reverse proxy transport cleanup failed: %s", type(exc).__name__
@@ -56,9 +74,13 @@ class InternetAccess:
             reverse = OpResult(
                 "Unknown", error_code=ErrorCode.CLEANUP_PENDING, cleanup=Cleanup.PENDING
             )
+        if reverse.cleanup is Cleanup.CONFIRMED:
+            self.reverse = None
         proxy = OpResult("Stopped")
         if self.proxy is not None:
             proxy = await terminate(self.proxy, asyncio.get_running_loop().time() + 7)
+            if proxy.cleanup is Cleanup.CONFIRMED:
+                self.proxy = None
         if (
             reverse.cleanup is not Cleanup.CONFIRMED
             or proxy.cleanup is not Cleanup.CONFIRMED
@@ -186,11 +208,27 @@ async def start_internet(
             terminal,
         )
         return InternetAccess(reverse, proxy)
-    except BaseException:
-        if proxy is not None:
-            result = await terminate(proxy, loop.time() + 7)
+    except BaseException as exc:
+        reverse = exc.owner if isinstance(exc, StartupCleanupError) else None
+        if isinstance(exc, ManagementCleanupError):
+            # Authentication failed before any listener was requested; still
+            # retain its concrete master if the composed rollback fails.
+            reverse = Forward(
+                exc.handle,
+                ForwardSpec(
+                    "reverse", spec.reverse_port, address, spec.local_port, True
+                ),
+            )
+        if reverse is not None or proxy is not None:
+            owner = InternetAccess(reverse, proxy)
+            try:
+                result = await owner.stop()
+            except Exception as cleanup:
+                raise StartupCleanupError(owner) from cleanup
             if result.cleanup is not Cleanup.CONFIRMED:
+                raise StartupCleanupError(owner) from exc
+            if isinstance(exc, (StartupCleanupError, ManagementCleanupError)):
                 raise OperationError(
-                    ErrorCode.CLEANUP_PENDING, "Proxy cleanup not confirmed"
-                ) from None
+                    ErrorCode.START_FAILED, "Reverse forwarding startup failed"
+                ) from exc
         raise

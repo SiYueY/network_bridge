@@ -43,6 +43,7 @@ from network_bridge.model import (
     OpResult,
     Profile,
     SessionState,
+    StartupCleanupError,
     UnitState,
 )
 from network_bridge.network import route_to
@@ -274,20 +275,39 @@ class Session:
     @property
     def _pending(self) -> list[OpResult]:
         """Unknown evidence and concrete retained SSH owners are distinct facts."""
-        return self._risks + [
-            replace(
+        historical = (
+            [
                 _failure(
                     ErrorCode.CLEANUP_PENDING,
-                    "SSH entry cleanup unverified",
+                    "Historical risk or risk storage requires manual verification",
                     self._id,
-                    key,
-                    unit=key.split(":", 1)[0] if ":" in key else None,
                     cleanup=Cleanup.PENDING,
-                ),
-                retained_artifacts=(str(owner.work),) if owner.work is not None else (),
-            )
-            for key, owner in self._pending_entries.items()
-        ]
+                )
+            ]
+            if self._journal is not None
+            and (self._journal.historical or self._journal.faulted)
+            else []
+        )
+        return (
+            historical
+            + self._risks
+            + [
+                replace(
+                    _failure(
+                        ErrorCode.CLEANUP_PENDING,
+                        "SSH entry cleanup unverified",
+                        self._id,
+                        key,
+                        unit=key.split(":", 1)[0] if ":" in key else None,
+                        cleanup=Cleanup.PENDING,
+                    ),
+                    retained_artifacts=(str(owner.work),)
+                    if owner.work is not None
+                    else (),
+                )
+                for key, owner in self._pending_entries.items()
+            ]
+        )
 
     @property
     def _stopping(self) -> bool:
@@ -1102,6 +1122,7 @@ class Session:
                         and not self._stopping
                         and self._id == prepared.session_id
                         and not self._pending
+                        and handle.is_alive()
                     ):
                         management = request.take_management()
                         self._units[unit_id] = _Unit(kind, handle, management, spec)
@@ -1123,6 +1144,8 @@ class Session:
         except OperationError as exc:
             if isinstance(exc, ManagementCleanupError):
                 self._pending_entries[request_id] = exc.handle
+            if isinstance(exc, StartupCleanupError):
+                handle = exc.owner
             outcome = _failure(
                 exc.code,
                 str(exc),
@@ -1131,7 +1154,7 @@ class Session:
                 unit_id,
                 Cleanup.PENDING
                 if exc.code is ErrorCode.CLEANUP_PENDING
-                and not isinstance(exc, ManagementCleanupError)
+                and not isinstance(exc, (ManagementCleanupError, StartupCleanupError))
                 else Cleanup.CONFIRMED,
             )
         except asyncio.CancelledError:
@@ -1176,8 +1199,16 @@ class Session:
                             retained_artifacts=rollback.retained_artifacts,
                             message="Startup withdrawal unconfirmed",
                         )
-                    elif outcome.error_code is ErrorCode.INTERNAL_ERROR:
-                        outcome = replace(outcome, cleanup=Cleanup.CONFIRMED)
+                    elif outcome.error_code in {
+                        ErrorCode.INTERNAL_ERROR,
+                        ErrorCode.CLEANUP_PENDING,
+                    }:
+                        outcome = replace(
+                            outcome,
+                            cleanup=Cleanup.CONFIRMED,
+                            error_code=ErrorCode.START_FAILED,
+                            message="Startup failed; owned resources withdrawn",
+                        )
                 if outcome is not None and outcome.cleanup is not Cleanup.CONFIRMED:
                     if not any(p.unit_id == unit_id for p in self._risks):
                         self._risks.append(replace(outcome, unit_id=unit_id))
@@ -1455,7 +1486,8 @@ class Session:
                 entry.cancel()
             if dependents:
                 await asyncio.gather(
-                    *(asyncio.shield(entry.completion) for _, entry in dependents)
+                    *(asyncio.shield(entry.completion) for _, entry in dependents),
+                    return_exceptions=True,
                 )
             # A dependent's Pending evidence remains independent. Withdraw a
             # failed data plane even if its shell could not be reaped.
@@ -1547,7 +1579,18 @@ class Session:
         tasks = tuple(self._tasks.values())
         try:
             if request is not None and request.task is not None:
-                await asyncio.shield(request.task)
+                try:
+                    await asyncio.shield(request.task)
+                except Exception as exc:
+                    logger.error("Request retirement failed: %s", type(exc).__name__)
+                    self._risks.append(
+                        _failure(
+                            ErrorCode.CLEANUP_PENDING,
+                            "Request retirement unconfirmed",
+                            self._id,
+                            cleanup=Cleanup.PENDING,
+                        )
+                    )
             if tasks:
                 await asyncio.gather(
                     *(asyncio.shield(entry.completion) for entry in tasks),
@@ -1595,7 +1638,12 @@ class Session:
                 )
             )
         async with self._lock:
-            if self._units or self._tasks or self._pending:
+            if (
+                self._units
+                or self._tasks
+                or self._pending
+                or (self._journal is not None and self._journal.records)
+            ):
                 return _failure(
                     ErrorCode.CLEANUP_PENDING,
                     "Resource cleanup not confirmed",

@@ -11,13 +11,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from network_bridge.config import validate
+from network_bridge.dds.bridge import start_bridged
 from network_bridge.diagnostics import configure_logging
 from network_bridge.files import (
     PartialTransfer,
     ResumeSlot,
     TransferSpec,
+    _batch,
     _observe,
     discard_managed_partial,
+    download,
     run_managed_transfer,
 )
 from network_bridge.model import (
@@ -31,10 +34,12 @@ from network_bridge.model import (
     Profile,
     Range,
     Remote,
+    StartupCleanupError,
     TcpIntent,
     TopicRule,
 )
 from network_bridge.process import spawn, terminate
+from network_bridge.recovery import RiskJournal
 from network_bridge.session import (
     Confirmation,
     LocalShellRequest,
@@ -574,6 +579,153 @@ class QualityTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
             with self.assertRaises(asyncio.CancelledError):
                 await asyncio.wait_for(task, 2)
+
+    async def test_native_startup_retains_owner_after_nested_rollback_failure(self):
+        owner = SimpleNamespace(
+            is_alive=lambda: False,
+            stop=AsyncMock(
+                side_effect=[
+                    OpResult(
+                        "Unknown",
+                        cleanup=Cleanup.PENDING,
+                        error_code=ErrorCode.CLEANUP_PENDING,
+                    ),
+                    OpResult("Stopped"),
+                ]
+            ),
+        )
+        prepared = await self.session.prepare(self.spec)
+        with patch(
+            "network_bridge.session.start_forward",
+            side_effect=StartupCleanupError(owner),
+        ):
+            result = await self.session.start(
+                prepared.request_id,
+                Confirmation(prepared.request_id, prepared.session_id, prepared.scope),
+            )
+        self.assertEqual(result.cleanup, Cleanup.PENDING)
+        self.assertEqual(len(self.session.snapshot().units), 1)
+        self.assertEqual(self.session.snapshot().units[0].state, "Unknown")
+        self.assertEqual(
+            (await self.session.prepare(self.spec)).error_code, ErrorCode.BUSY
+        )
+        self.assertEqual((await self.session.disconnect()).cleanup, Cleanup.CONFIRMED)
+        self.assertEqual(owner.stop.await_count, 2)
+
+    async def test_remote_deployment_intent_survives_lost_creation_ack(self):
+        journal = RiskJournal(self.root)
+        path = replace(self.path, control=self.root / "ctl", host_key="SHA256:fixture")
+        policy = DdsIntent(
+            90, "127.0.0.1", bridge_wan_ip="192.0.2.1", local_wan_ip="192.0.2.2"
+        )
+
+        async def deploy(_path, _artifact, _config, _runtime, work):
+            record = journal.records[("fixture", "remote_router")]
+            self.assertEqual(record["phase"], "intent")
+            self.assertEqual(record["identity"]["work"], work)
+            self.assertEqual(record["identity"]["boot_id"], "fixture-boot")
+            raise OperationError(
+                ErrorCode.CLEANUP_PENDING, "lost mkdir acknowledgement"
+            )
+
+        with (
+            patch("network_bridge.dds.bridge.inspect_dds_path", return_value=()),
+            patch("network_bridge.dds.bridge._remote", return_value=b"fixture-boot"),
+            patch("network_bridge.dds.bridge._deploy", side_effect=deploy),
+        ):
+            with self.assertRaises(OperationError) as ctx:
+                await start_bridged(
+                    policy,
+                    path,
+                    self.root / "local",
+                    self.root / "bridge",
+                    self.root,
+                    preview=True,
+                    source_isolated=True,
+                    budget_confirmed=True,
+                    journal=journal,
+                    unit_id="fixture",
+                )
+        self.assertEqual(ctx.exception.code, ErrorCode.CLEANUP_PENDING)
+        historical = RiskJournal(self.root)
+        self.assertTrue(historical.historical)
+        self.assertRegex(
+            historical.records[("fixture", "remote_router")]["identity"]["work"],
+            r"^/tmp/nb-[0-9a-f]{32}$",
+        )
+
+    async def test_historical_risk_blocks_backend_and_survives_disconnect(self):
+        original = RiskJournal(self.root)
+        original.begin("historical", "process", {"work": "/tmp/fixture"}, "Local")
+        before = original.path.read_bytes()
+        session = Session(RiskJournal(self.root))
+        self.assertEqual(
+            (await session.select(Profile("direct", ()))).error_code, ErrorCode.BUSY
+        )
+        self.assertEqual((await session.prepare(self.spec)).error_code, ErrorCode.BUSY)
+        self.assertEqual((await session.disconnect()).cleanup, Cleanup.PENDING)
+        self.assertEqual(original.path.read_bytes(), before)
+
+    async def test_committed_download_survives_journal_failure(self):
+        journal = RiskJournal(self.root)
+        path = replace(self.path, host_key="SHA256:fixture")
+        target = self.root / "download"
+        spec = TransferSpec(target, "/remote/source", 1024, 3, 10, True)
+        real_owned = journal.owned
+
+        def owned(unit_id, kind, identity):
+            if identity.get("commit") == "committed":
+                raise OSError("fixture journal write failure")
+            return real_owned(unit_id, kind, identity)
+
+        async def readback(_path, _spec, _source, destination, _deadline):
+            destination.write_bytes(b"abc")
+
+        with (
+            patch.object(journal, "owned", side_effect=owned),
+            patch("network_bridge.files._readback", side_effect=readback),
+        ):
+            result = await download(path, spec, journal=journal, unit_id="fixture")
+        self.assertEqual(target.read_bytes(), b"abc")
+        self.assertEqual(result.commit, "committed")
+        self.assertEqual(result.verification, "not_verified")
+        self.assertEqual(result.cleanup, Cleanup.CONFIRMED)
+        self.assertFalse(journal.records)
+
+    async def test_batch_budget_failure_preserves_native_cleanup_error(self):
+        # The observation and native task finish in the same scheduling turn.
+        stage = self.root / "stage"
+        stage.write_bytes(b"oversize")
+        spec = TransferSpec(self.root / "target", "/remote/source", 1024, 1, 10, True)
+        path = replace(self.path, control=self.root / "ctl")
+
+        async def native(*args, **kwargs):
+            raise OperationError(ErrorCode.CLEANUP_PENDING, "fixture withdrawal failed")
+
+        with patch("network_bridge.files.run", side_effect=native):
+            with self.assertRaises(OperationError) as ctx:
+                await _batch(path, spec, "fixture", observe=stage)
+        self.assertEqual(ctx.exception.code, ErrorCode.CLEANUP_PENDING)
+
+    async def test_journal_write_failure_blocks_new_risk_until_known_retry(self):
+        journal = RiskJournal(self.root)
+        journal.begin("fixture", "process", {"work": "/tmp/fixture"}, "Local")
+        with (
+            patch.object(journal, "_save", wraps=journal._save),
+            patch(
+                "network_bridge.recovery.write_risk_records",
+                side_effect=OSError("fixture write failure"),
+            ),
+        ):
+            with self.assertRaises(OSError):
+                journal.finish("fixture", "process")
+        self.assertTrue(journal.faulted)
+        self.assertIn(("fixture", "process"), journal.records)
+        with self.assertRaises(OperationError):
+            journal.begin("other", "process", {}, "Local")
+        journal.finish("fixture", "process")
+        self.assertFalse(journal.faulted)
+        self.assertFalse(journal.records)
 
 
 class BoundaryTests(unittest.TestCase):

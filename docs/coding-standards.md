@@ -99,6 +99,13 @@ Do not add boilerplate comments or speculative abstractions.
   infer directory ownership from an externally supplied ControlPath. Distinguish
   retained in-memory owners from unknown historical risk. Discard a verified
   local download stage locally; only upload-stage removal needs remote access.
+- Native startup failures with a known owner must carry that actual owner to
+  Session, including failures inside composite DDS or Internet startup. Never
+  substitute an anonymous Pending result for a known, retryable owner.
+- Persist the exact risky deployment intent before creation; intent is not
+  ownership. Historical records and uncertain journal writes block new
+  operations at the Session boundary. Only verified current owners may retire
+  their records; do not attempt general cross-process recovery.
 - Treat file publication, content verification and transport/stage cleanup as
   independent facts. Do not report a committed file as uncommitted when a
   cancellation or diagnostic failure occurs after its publication point.

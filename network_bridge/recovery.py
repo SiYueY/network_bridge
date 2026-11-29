@@ -155,6 +155,7 @@ class RiskJournal:
         self.boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         self.records: dict[tuple[str, str], dict] = {}
         self.historical = False
+        self.faulted = False
         if self.path.exists() or self.path.is_symlink():
             info = self.path.lstat()
             if (
@@ -187,16 +188,24 @@ class RiskJournal:
                 ) from exc
 
     def _save(self) -> None:
-        write_risk_records(
-            self.path, self.instance_id, self.boot_id, list(self.records.values())
-        )
+        try:
+            write_risk_records(
+                self.path, self.instance_id, self.boot_id, list(self.records.values())
+            )
+        except Exception:
+            # A replacement may already be visible when directory fsync fails.
+            # Block new operations until a known-owner write succeeds; do not
+            # treat the previous in-memory snapshot as durable evidence.
+            self.faulted = True
+            raise
+        self.faulted = False
 
     def begin(
         self, unit_id: str, kind: str, identity: dict, target_identity: str
     ) -> None:
         """Record intent before a risky native resource can be created."""
         key = (unit_id, kind)
-        if self.historical or key in self.records:
+        if self.historical or self.faulted or key in self.records:
             raise OperationError(
                 ErrorCode.CLEANUP_PENDING, "Unresolved historical risk record"
             )
