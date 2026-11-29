@@ -255,9 +255,8 @@ class BridgeApp(App):
         title: str,
         fields: list[tuple[str, str, str]],
         note: str = "",
-        validator: Callable[[dict[str, str]], object] | None = None,
     ) -> dict[str, str] | None:
-        return await self.push_screen_wait(Form(title, tuple(fields), note, validator))
+        return await self.push_screen_wait(Form(title, tuple(fields), note))
 
     async def confirm(self, title: str, details: str) -> bool:
         return await self.push_screen_wait(Confirm(title, details))
@@ -321,7 +320,6 @@ class BridgeApp(App):
             fields = await self.form(
                 "Network configuration",
                 profile_fields(name, old),
-                validator=lambda values: profile_candidate(self.config, old, values),
             )
             if fields is None:
                 return
@@ -534,7 +532,6 @@ class BridgeApp(App):
             "DDS " + action,
             dds_fields(policy, bridged),
             "Preview has no cross-domain data path. Reader without reclaim may continue traffic after the last reader exits. Any may forward continuously.",
-            validator=candidate,
         )
         if fields is None:
             return
@@ -632,14 +629,14 @@ class BridgeApp(App):
                         "",
                     ),
                 ],
-                validator=forwarding_candidate,
             )
             if f:
+                forward = forwarding_candidate(f)
                 path, entry = await self.paths(f["target"])
                 await self.operate(
                     MappingSpec(
                         path,
-                        forwarding_candidate(f),
+                        forward,
                         f["target"],
                         f["auth"] == "yes",
                         entry,
@@ -683,14 +680,14 @@ class BridgeApp(App):
                     ("policy", "Confirmed reverse loopback policy and scope? yes", ""),
                     ("auth", "Interactive native authentication? yes/no", "no"),
                 ],
-                validator=internet_candidate,
             )
             if f:
+                internet = internet_candidate(f)
                 path, entry = await self.paths(f["target"])
                 await self.operate(
                     InternetRequest(
                         path,
-                        internet_candidate(f),
+                        internet,
                         f["target"],
                         f["auth"] == "yes",
                         entry,
@@ -784,11 +781,10 @@ class BridgeApp(App):
                     "no",
                 ),
             ],
-            validator=lambda fields: transfer_candidate(fields, direction),
         )
         if f:
-            path, entry = await self.paths(f["target"])
             spec = transfer_candidate(f, direction)
+            path, entry = await self.paths(f["target"])
             await self.operate(
                 ManagedFileRequest(
                     path, f["target"], direction, spec, f["auth"] == "yes", entry

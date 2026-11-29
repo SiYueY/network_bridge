@@ -22,5 +22,3 @@ ModalScreen { align: center middle; background: #000000 55%; }
 .actions Button { margin-left: 1; }
 
 #topics-list {height: 8; }
-
-#form-error { color: #ef9a9a; height: auto; }

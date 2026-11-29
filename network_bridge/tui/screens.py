@@ -1,7 +1,6 @@
 """Small keyboard-accessible forms and explicit confirmation dialogs."""
 
 import shlex
-from collections.abc import Callable
 from dataclasses import replace
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -18,6 +17,7 @@ from network_bridge.internet import InternetSpec, validate_internet
 from network_bridge.model import (
     Config,
     DdsIntent,
+    ErrorCode,
     Host,
     OperationError,
     Profile,
@@ -38,11 +38,9 @@ class Form(ModalScreen[dict[str, str] | None]):
         title: str,
         fields: tuple[tuple[str, str, str], ...],
         note: str = "",
-        validator: Callable[[dict[str, str]], object] | None = None,
     ) -> None:
         super().__init__()
         self.heading, self.fields, self.note = title, fields, note
-        self.validator = validator
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes="dialog"):
@@ -52,7 +50,6 @@ class Form(ModalScreen[dict[str, str] | None]):
             for index, (_, label, value) in enumerate(self.fields):
                 yield Label(label, markup=False)
                 yield Input(value, id=f"field-{index}")
-            yield Static("", id="form-error", markup=False)
             with Horizontal(classes="actions"):
                 yield Button("Cancel", id="cancel")
                 yield Button("Continue", id="accept", variant="primary")
@@ -76,12 +73,6 @@ class Form(ModalScreen[dict[str, str] | None]):
             key: self.query_one(f"#field-{i}", Input).value.strip()
             for i, (key, _, _) in enumerate(self.fields)
         }
-        if self.validator is not None:
-            try:
-                self.validator(values)
-            except (OperationError, ValueError) as exc:
-                self.query_one("#form-error", Static).update(str(exc))
-                return
         self.dismiss(values)
 
 
@@ -236,7 +227,7 @@ def profile_fields(name: str, profile: Profile | None) -> list[tuple[str, str, s
             "Topology: direct / bridged",
             profile.topology if profile else "direct",
         ),
-        ("bridge", "Bridge host / IPv4", bridge.host if bridge else ""),
+        ("bridge", "Bridge IPv4", bridge.host if bridge else ""),
         ("user", "Bridge SSH user", bridge.user if bridge else ""),
         ("port", "Bridge SSH port", str(bridge.port) if bridge else "22"),
         (
@@ -330,7 +321,9 @@ def _rules(text: str) -> tuple[TopicRule, ...]:
 
 
 def dds_fields(policy: DdsIntent | None, bridged: bool) -> list[tuple[str, str, str]]:
-    """Expose both native filter sets; editing may not silently remove exclusions."""
+    """Keep the original form; show extra exclusions only for combined scope."""
+    mixed = bool(policy and policy.allowlist and policy.blocklist)
+    rules = (policy.allowlist or policy.blocklist) if policy else ()
     return [
         ("domain", "LAN Domain", str(policy.lan_domain) if policy else ""),
         ("lan", "LAN interface IPv4", policy.lan_interface if policy else ""),
@@ -339,39 +332,33 @@ def dds_fields(policy: DdsIntent | None, bridged: bool) -> list[tuple[str, str, 
             "Loopback Domain",
             str(policy.loopback_domain) if policy else "42",
         ),
-        *(
-            (
-                [
-                    (
-                        "bwan",
-                        "Bridge WAN IPv4",
-                        (policy.bridge_wan_ip or "") if policy else "",
-                    ),
-                    (
-                        "lwan",
-                        "Local WAN IPv4",
-                        (policy.local_wan_ip or "") if policy else "",
-                    ),
-                    ("arch", "Bridge architecture: amd64 / arm64", ""),
-                ]
-            )
-            if bridged
-            else []
+        (
+            "bwan",
+            "Bridge WAN IPv4 (Bridged)",
+            (policy.bridge_wan_ip or "") if policy else "",
         ),
+        (
+            "lwan",
+            "Local WAN IPv4 (Bridged)",
+            (policy.local_wan_ip or "") if policy else "",
+        ),
+        ("arch", "Bridge architecture: amd64 / arm64", ""),
         (
             "filter",
             "Filtering: all / allowlist / blocklist",
             policy.filtering if policy else "",
         ),
-        (
-            "rules",
-            "Allow rules: raw topic [type]; separate by ;",
-            _rule_text(policy.allowlist) if policy else "",
-        ),
-        (
-            "blocked",
-            "Block rules: raw topic [type]; separate by ;",
-            _rule_text(policy.blocklist) if policy else "",
+        ("rules", "Rules: raw topic [type]; separate by ;", _rule_text(rules)),
+        *(
+            [
+                (
+                    "blocked",
+                    "Block rules: raw topic [type]; separate by ;",
+                    _rule_text(policy.blocklist),
+                )
+            ]
+            if mixed
+            else []
         ),
         ("trigger", "reader / any", policy.trigger if policy else "reader"),
         (
@@ -393,20 +380,29 @@ def dds_candidate(
     choice(mode, "all", "allowlist", "blocklist")
     if bridged:
         choice(fields["arch"], "amd64", "arm64")
+    rules = _rules(fields["rules"])
+    exclusions = _rules(fields.get("blocked", ""))
+    if mode == "allowlist" and "blocked" not in fields and previous is not None:
+        # Switching a previously blocked scope to allowlist must not silently
+        # discard the original exclusions. The effective scope confirmation
+        # presents the retained rules before any operation is started.
+        exclusions = previous.blocklist
+    if mode == "blocklist":
+        exclusions = tuple(dict.fromkeys((*rules, *exclusions)))
+    if mode == "all" and (rules or exclusions):
+        raise OperationError(
+            ErrorCode.INVALID_CONFIG, "Clear all rules before selecting all"
+        )
     policy = replace(
         previous or DdsIntent(int(fields["domain"]), fields["lan"]),
         lan_domain=int(fields["domain"]),
         lan_interface=fields["lan"],
         loopback_domain=int(fields["loopback"]),
-        bridge_wan_ip=(fields["bwan"] or None)
-        if bridged
-        else (previous.bridge_wan_ip if previous else None),
-        local_wan_ip=(fields["lwan"] or None)
-        if bridged
-        else (previous.local_wan_ip if previous else None),
+        bridge_wan_ip=fields["bwan"] or None,
+        local_wan_ip=fields["lwan"] or None,
         filtering=mode,
-        allowlist=_rules(fields["rules"]),
-        blocklist=_rules(fields["blocked"]),
+        allowlist=rules if mode == "allowlist" else (),
+        blocklist=exclusions,
         trigger=fields["trigger"],
         reclaim=not preview and yes(fields["reclaim"]),
     )
