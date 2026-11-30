@@ -10,6 +10,9 @@ provenance remain pending.
 
 ## Run the portable directory
 
+A portable release has not yet been published. See Development below for
+source-mode usage and the candidate assembly instructions.
+
 On Ubuntu with system Python 3.10–3.12, OpenSSH client and iproute2, extract
 the ZIP or copy the complete directory. No pip, uv or system installation
 is required on the target. Keep the files together.
@@ -92,3 +95,7 @@ runtime dependencies, both DDS AppImages, license notices, manifest and
 SHA256SUMS. No third-party binaries or generated releases belong in Git.
 The manifest describes the source commit and candidate limitations; a
 successful assembly or checksum verification is not production qualification.
+
+## License
+
+Network Bridge is licensed under the [Apache License 2.0](LICENSE).

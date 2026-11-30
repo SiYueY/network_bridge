@@ -25,6 +25,8 @@ htmlcov/
 /runtime/
 /recovery/
 /logs/
+*.log
+/profiles.json
 .env
 .env.*
 !.env.example
