@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 from integration_native import http, request
-from textual.widgets import Button, Input, SelectionList
+from textual.widgets import Button, Checkbox, Input, Select, SelectionList
 
 from network_bridge.config import save
 from network_bridge.model import Config, DdsIntent, Host, Profile, Remote
@@ -57,9 +57,13 @@ async def main():
                 )
                 for index, (key, _, _) in enumerate(app.screen.fields):
                     if key in values:
-                        app.screen.query_one(f"#field-{index}", Input).value = values[
-                            key
-                        ]
+                        widget = app.screen.query_one(f"#field-{index}")
+                        if isinstance(widget, Checkbox):
+                            widget.value = values[key] == "yes"
+                        elif isinstance(widget, (Select, Input)):
+                            widget.value = values[key]
+                        else:
+                            raise AssertionError(f"Unexpected control: {key}")
                 app.screen.query_one("#accept", Button).press()
 
             async def confirm(accept=True):
@@ -147,7 +151,7 @@ async def main():
                     {
                         "target": "robot",
                         "port": "19003",
-                        "reverse": "19004",
+                        "reverse_port": "19004",
                         "policy": "yes",
                     }
                 )

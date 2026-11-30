@@ -1,15 +1,25 @@
 """Small keyboard-accessible forms and explicit confirmation dialogs."""
 
 import shlex
+from collections.abc import Callable
 from dataclasses import replace
 from ipaddress import IPv4Address
 from pathlib import Path
+from typing import TypeVar
 
 from rich.text import Text
 from textual.app import ComposeResult
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, SelectionList, Static
+from textual.widgets import (
+    Button,
+    Checkbox,
+    Input,
+    Label,
+    Select,
+    SelectionList,
+    Static,
+)
 
 from network_bridge.config import validate, validate_dds
 from network_bridge.files import TransferSpec, validate_transfer
@@ -27,9 +37,104 @@ from network_bridge.model import (
 from network_bridge.session import UnitSnapshot
 from network_bridge.tcp import ForwardSpec, validate_forward
 
+T = TypeVar("T")
 
-class Form(ModalScreen[dict[str, str] | None]):
-    """Collect only fields required by the current operation."""
+
+class Dialog(ModalScreen[T]):
+    """Common fixed modal geometry and native control behavior."""
+
+    BINDINGS = [
+        ("pageup", "page_up", "Page up"),
+        ("pagedown", "page_down", "Page down"),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._restore_focus: str | None = None
+
+    def compose(self) -> ComposeResult:
+        yield Static("Resize terminal to at least 80 × 24", classes="dialog-resize")
+        yield from self.compose_dialog()
+
+    def compose_dialog(self) -> ComposeResult:
+        raise NotImplementedError
+
+    def on_mount(self) -> None:
+        for button in self.query(Button):
+            button.styles.line_pad = 0
+        self.call_after_refresh(self.on_resize)
+
+    def on_resize(self) -> None:
+        if not self.is_mounted or not self.query(".dialog"):
+            return
+        panel = self.query_one(".dialog")
+        small = self.size.width < 80 or self.size.height < 24
+        if small and panel.display:
+            self._restore_focus = self.focused.id if self.focused else None
+        panel.display = not small
+        self.query_one(".dialog-resize").display = small
+        if not small and self._restore_focus:
+            self.query_one("#" + self._restore_focus).focus()
+            self._restore_focus = None
+
+    def action_page_up(self) -> None:
+        self.query_one(".dialog-body", VerticalScroll).scroll_page_up(animate=False)
+
+    def action_page_down(self) -> None:
+        self.query_one(".dialog-body", VerticalScroll).scroll_page_down(animate=False)
+
+
+_CHOICES = {
+    "topology": ("direct", "bridged"),
+    "arch": ("amd64", "arm64"),
+    "filter": ("all", "allowlist", "blocklist"),
+    "trigger": ("reader", "any"),
+    "direction": ("local", "reverse"),
+    "mode": ("direct", "proxy"),
+    "ros": ("humble", "jazzy"),
+}
+
+
+_CHECK_FIELDS = frozenset(
+    {
+        "isolated",
+        "reclaim",
+        "auth",
+        "reverse",
+        "policy",
+        "trust",
+        "stable",
+        "link",
+        "overwrite",
+        "resume",
+    }
+)
+
+
+def _section(key: str, title: str) -> str:
+    if key in _CHECK_FIELDS:
+        return "Confirmation"
+    if title.startswith("DDS "):
+        return (
+            "Filtering"
+            if key in {"filter", "rules"}
+            else "Network"
+            if key != "trigger"
+            else "Filtering"
+        )
+    if title == "Network configuration":
+        return (
+            "Profile"
+            if key in {"name", "topology"}
+            else "Remote"
+            if key.startswith("remote_")
+            else "Bridge"
+        )
+    return "Configuration"
+
+
+class Form(Dialog[dict[str, str] | None]):
+    """Collect task inputs in native controls and preserve explicit confirmation."""
 
     BINDINGS = [("escape", "dismiss(None)", "Cancel")]
 
@@ -38,21 +143,87 @@ class Form(ModalScreen[dict[str, str] | None]):
         title: str,
         fields: tuple[tuple[str, str, str], ...],
         note: str = "",
+        choices: dict[str, tuple[str, ...]] | None = None,
+        validator: Callable[[dict[str, str]], object] | None = None,
     ) -> None:
         super().__init__()
         self.heading, self.fields, self.note = title, fields, note
+        self.choices = choices or {}
+        self.validator = validator
 
-    def compose(self) -> ComposeResult:
-        with VerticalScroll(classes="dialog"):
-            yield Label(self.heading, classes="dialog-title")
-            if self.note:
-                yield Static(self.note, markup=False)
-            for index, (_, label, value) in enumerate(self.fields):
-                yield Label(label, markup=False)
-                yield Input(value, id=f"field-{index}")
+    def compose_dialog(self) -> ComposeResult:
+        with Vertical(classes="dialog") as panel:
+            panel.border_title = Text(self.heading)
+            with VerticalScroll(classes="dialog-body"):
+                groups: dict[str, list[tuple[int, str, str, str]]] = {}
+                for index, (key, label, value) in enumerate(self.fields):
+                    groups.setdefault(_section(key, self.heading), []).append(
+                        (index, key, label, value)
+                    )
+                for title, fields in groups.items():
+                    with Vertical(classes="dialog-group") as group:
+                        group.border_title = title
+                        for index, key, label, value in fields:
+                            ident = f"field-{index}"
+                            if key in _CHECK_FIELDS:
+                                yield Checkbox(
+                                    label, value=value == "yes", compact=True, id=ident
+                                )
+                            else:
+                                with Horizontal(classes="field-row"):
+                                    yield Label(
+                                        label, classes="field-label", markup=False
+                                    )
+                                    yield Static("", classes="field-gap")
+                                    options = self.choices.get(
+                                        key, _CHOICES.get(key, ())
+                                    )
+                                    if options:
+                                        yield Select(
+                                            [(Text(v), v) for v in options],
+                                            value=value
+                                            if value in options
+                                            else Select.NULL,
+                                            allow_blank=True,
+                                            compact=True,
+                                            id=ident,
+                                        )
+                                    else:
+                                        yield Input(
+                                            value,
+                                            id=ident,
+                                            compact=True,
+                                            select_on_focus=False,
+                                            disabled=key in self.choices
+                                            and not options,
+                                        )
+                yield Static("", id="form-error", markup=False)
+                if self.note:
+                    with Vertical(classes="dialog-group") as group:
+                        group.border_title = "Information"
+                        yield Static(self.note, classes="muted", markup=False)
             with Horizontal(classes="actions"):
                 yield Button("Cancel", id="cancel")
                 yield Button("Continue", id="accept", variant="primary")
+
+    def on_mount(self) -> None:
+        super().on_mount()
+        self.query_one("#field-0" if self.fields else "#accept").focus()
+        self._update_topology()
+
+    def _update_topology(self) -> None:
+        controls = {
+            key: self.query_one(f"#field-{i}")
+            for i, (key, _, _) in enumerate(self.fields)
+        }
+        topology = controls.get("topology")
+        if isinstance(topology, Select):
+            for key in ("bridge", "user", "port"):
+                if key in controls:
+                    controls[key].disabled = topology.value != "bridged"
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        self._update_topology()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
@@ -66,17 +237,43 @@ class Form(ModalScreen[dict[str, str] | None]):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         event.stop()
         if self.app.screen is self:
-            self.submit()
+            index = int(event.input.id.removeprefix("field-"))
+            for next_index in range(index + 1, len(self.fields)):
+                widget = self.query_one(f"#field-{next_index}")
+                if not widget.disabled:
+                    widget.focus()
+                    return
+            self.query_one("#accept").focus()
 
     def submit(self) -> None:
-        values = {
-            key: self.query_one(f"#field-{i}", Input).value.strip()
-            for i, (key, _, _) in enumerate(self.fields)
-        }
+        values = {}
+        for i, (key, _, _) in enumerate(self.fields):
+            widget = self.query_one(f"#field-{i}")
+            if isinstance(widget, Checkbox):
+                value = "yes" if widget.value else "no"
+            elif isinstance(widget, Select):
+                value = "" if widget.value is Select.NULL else str(widget.value)
+            elif isinstance(widget, Input):
+                value = widget.value.strip()
+            else:
+                raise TypeError("Unexpected form control")
+            values[key] = value
+        try:
+            for key, options in self.choices.items():
+                if options and not values.get(key) and key not in {"dds", "proxy"}:
+                    raise ValueError("Select a value before continuing.")
+            if self.validator:
+                self.validator(values)
+        except (OperationError, ValueError, OSError) as exc:
+            error = self.query_one("#form-error", Static)
+            error.update(str(exc))
+            error.display = True
+            error.scroll_visible(animate=False)
+            return
         self.dismiss(values)
 
 
-class Confirm(ModalScreen[bool]):
+class Confirm(Dialog[bool]):
     """Require an explicit affirmative response; Escape always rejects."""
 
     BINDINGS = [("escape", "dismiss(False)", "Cancel")]
@@ -85,13 +282,18 @@ class Confirm(ModalScreen[bool]):
         super().__init__()
         self.heading, self.details = heading, details
 
-    def compose(self) -> ComposeResult:
-        with VerticalScroll(classes="dialog"):
-            yield Label(self.heading, classes="dialog-title")
-            yield Static(self.details, markup=False)
+    def compose_dialog(self) -> ComposeResult:
+        with Vertical(classes="dialog") as panel:
+            panel.border_title = Text(self.heading)
+            with VerticalScroll(classes="dialog-body"):
+                yield Static(self.details, markup=False)
             with Horizontal(classes="actions"):
                 yield Button("Cancel", id="cancel")
                 yield Button("Confirm", id="accept", variant="primary")
+
+    def on_mount(self) -> None:
+        super().on_mount()
+        self.query_one("#cancel").focus()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
@@ -100,7 +302,7 @@ class Confirm(ModalScreen[bool]):
         self.dismiss(event.button.id == "accept")
 
 
-class Details(ModalScreen[None]):
+class Details(Dialog[None]):
     """Read-only presentation of actual scope or status."""
 
     BINDINGS = [("escape", "dismiss(None)", "Close")]
@@ -109,17 +311,25 @@ class Details(ModalScreen[None]):
         super().__init__()
         self.heading, self.details = heading, details
 
-    def compose(self) -> ComposeResult:
-        with VerticalScroll(classes="dialog"):
-            yield Label(self.heading, classes="dialog-title")
-            yield Static(self.details, markup=False)
-            yield Button("Close", id="close")
+    def compose_dialog(self) -> ComposeResult:
+        with Vertical(classes="dialog") as panel:
+            panel.border_title = Text(self.heading)
+            with VerticalScroll(classes="dialog-body"):
+                yield Static(self.details, markup=False)
+            with Horizontal(classes="actions"):
+                yield Button("Close", id="close")
 
-    def on_button_pressed(self) -> None:
-        self.dismiss(None)
+    def on_mount(self) -> None:
+        super().on_mount()
+        self.query_one(".dialog-body").focus()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        if self.app.screen is self:
+            self.dismiss(None)
 
 
-class Topics(ModalScreen[tuple[tuple[str, str], ...] | None]):
+class Topics(Dialog[tuple[tuple[str, str], ...] | None]):
     """Select exact observed name/type pairs; never infer endpoint identity from names."""
 
     BINDINGS = [("escape", "dismiss(None)", "Close")]
@@ -132,23 +342,36 @@ class Topics(ModalScreen[tuple[tuple[str, str], ...] | None]):
         for event in unit.discovery:
             self.events.setdefault((event.name, event.type), []).append(event)
 
-    def compose(self) -> ComposeResult:
-        with VerticalScroll(classes="dialog"):
-            yield Label("Observed LAN topics")
-            yield Static(
-                "Discovery incomplete; observations may be missing."
-                if self.unit.discovery_incomplete
-                else "LAN observations, not a source-IP guarantee.",
-                markup=False,
-            )
-            yield Input(placeholder="Filter raw topic / type", id="topic-search")
-            yield SelectionList(id="topics-list")
+    def compose_dialog(self) -> ComposeResult:
+        with Vertical(classes="dialog") as panel:
+            panel.border_title = "Observed LAN topics"
+            with VerticalScroll(classes="dialog-body"):
+                yield Static(
+                    "Discovery incomplete; observations may be missing."
+                    if self.unit.discovery_incomplete
+                    else "LAN observations, not a source-IP guarantee.",
+                    classes="muted",
+                    markup=False,
+                )
+                yield Input(placeholder="Filter raw topic / type", id="topic-search")
+                yield SelectionList(id="topics-list")
             with Horizontal(classes="actions"):
                 yield Button("Close", id="cancel")
                 yield Button("Use selected", id="accept", variant="primary")
+            yield Static(
+                "Tab · ↑/↓ · Space select · Enter · Esc",
+                classes="dialog-hint",
+                markup=False,
+            )
 
     def on_mount(self) -> None:
+        super().on_mount()
         self.filter("")
+        self.query_one("#topic-search").focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.query_one("#topics-list").focus()
 
     def filter(self, search: str) -> None:
         items = self.query_one(SelectionList)
@@ -178,6 +401,9 @@ class Topics(ModalScreen[tuple[tuple[str, str], ...] | None]):
                 )
             )
 
+        if items.option_count and items.highlighted is None:
+            items.highlighted = 0
+
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "topic-search":
             self.filter(event.value)
@@ -205,86 +431,88 @@ class Topics(ModalScreen[tuple[tuple[str, str], ...] | None]):
 
 
 def profile_fields(name: str, profile: Profile | None) -> list[tuple[str, str, str]]:
-    """Render persisted intent without losing SSH identity-file quoting."""
+    """Expose a basic topology and at most one Remote; preserve complex profiles."""
     bridge = profile.bridge if profile else None
-    entries = []
-    if profile:
-        for target, remote in profile.remotes:
-            ssh = remote.ssh
-            row = [
-                target,
-                remote.address,
-                ssh.user if ssh else "-",
-                str(ssh.port if ssh else 22),
-            ]
-            if ssh and ssh.identity_file:
-                row.append(ssh.identity_file)
-            entries.append(shlex.join(row))
-    return [
+    fields = [
         ("name", "Profile name", name),
-        (
-            "topology",
-            "Topology: direct / bridged",
-            profile.topology if profile else "direct",
-        ),
-        ("bridge", "Bridge IPv4", bridge.host if bridge else ""),
+        ("topology", "Topology", profile.topology if profile else "direct"),
+        ("bridge", "Bridge SSH host", bridge.host if bridge else ""),
         ("user", "Bridge SSH user", bridge.user if bridge else ""),
-        ("port", "Bridge SSH port", str(bridge.port) if bridge else "22"),
-        (
-            "key",
-            "Bridge identity file (optional)",
-            (bridge.identity_file or "") if bridge else "",
-        ),
-        (
-            "remotes",
-            "Remote entries: name IPv4 user port [identity]; separate by ; (user - = DDS only)",
-            "; ".join(entries),
-        ),
+        ("port", "Bridge SSH port", str(bridge.port if bridge else 22)),
     ]
+    if profile is None or len(profile.remotes) <= 1:
+        target, remote = (
+            profile.remotes[0] if profile and profile.remotes else ("", None)
+        )
+        ssh = remote.ssh if remote else None
+        fields.extend(
+            [
+                ("remote_name", "Remote name", target),
+                ("remote_addr", "Remote IPv4", remote.address if remote else ""),
+                ("remote_user", "Remote SSH user", ssh.user if ssh else ""),
+                ("remote_port", "Remote SSH port", str(ssh.port if ssh else 22)),
+            ]
+        )
+    return fields
+
+
+def _basic_remotes(
+    previous: Profile | None, fields: dict[str, str]
+) -> tuple[tuple[str, Remote], ...]:
+    old = previous.remotes if previous else ()
+    if len(old) > 1:
+        return old
+    name, address, user = (
+        fields[key] for key in ("remote_name", "remote_addr", "remote_user")
+    )
+    if not name and not address and not user:
+        if old:
+            raise ValueError(
+                "Remove an existing Remote explicitly in the configuration file."
+            )
+        return ()
+    if not name or not address:
+        raise ValueError("Remote name and address are both required.")
+    address = str(IPv4Address(address))
+    port = int(fields["remote_port"])
+    old_name, remote = old[0] if old else ("", None)
+    old_host = remote.ssh if remote else None
+    unchanged = remote and (name, address, user, port) == (
+        old_name,
+        remote.address,
+        old_host.user if old_host else "",
+        old_host.port if old_host else 22,
+    )
+    if unchanged:
+        return old
+    if old_host and (old_host.identity_file or old_host.host != remote.address):
+        raise ValueError(
+            "Edit this Remote's advanced SSH identity in the configuration file."
+        )
+    return ((name, Remote(address, Host(address, user, port) if user else None)),)
 
 
 def profile_candidate(
     config: Config, previous: Profile | None, fields: dict[str, str]
 ) -> Config:
-    """Parse the existing compact UI form; preserve unrelated persisted intent."""
-    lexer = shlex.shlex(fields["remotes"], posix=True, punctuation_chars=";")
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    entries: list[list[str]] = [[]]
-    for token in lexer:
-        if token == ";" and len(entries[-1]) >= 4:
-            entries.append([])
-        else:
-            entries[-1].append(token)
-    old_remotes = dict(previous.remotes) if previous else {}
-    remotes: list[tuple[str, Remote]] = []
-    for row in entries:
-        if not row:
-            continue
-        if not 4 <= len(row) <= 5:
-            raise ValueError(
-                "Each Remote needs name, IPv4, user, port and optional quoted identity."
-            )
-        name, address, user, port, *identity = row
-        address = str(IPv4Address(address))
-        old = old_remotes.get(name)
-        host = None
-        if user != "-":
-            trust_name = (
-                old.ssh.host if old and old.address == address and old.ssh else address
-            )
-            host = Host(trust_name, user, int(port), identity[0] if identity else None)
-        remotes.append((name, Remote(address, host)))
+    """Update only basic topology fields, preserving unrelated persisted intent."""
     bridge = None
+    old_bridge = previous.bridge if previous else None
     if fields["topology"] == "bridged":
-        bridge = Host(
-            fields["bridge"], fields["user"], int(fields["port"]), fields["key"] or None
+        host, user, port = fields["bridge"], fields["user"], int(fields["port"])
+        unchanged = old_bridge and (host, user, port) == (
+            old_bridge.host,
+            old_bridge.user,
+            old_bridge.port,
         )
+        bridge = old_bridge if unchanged else Host(host, user, port)
+    if old_bridge and old_bridge.identity_file and bridge != old_bridge:
+        raise ValueError("Edit the advanced Bridge identity in the configuration file.")
     profile = replace(
         previous or Profile("direct", ()),
         topology=fields["topology"],
         bridge=bridge,
-        remotes=tuple(remotes),
+        remotes=_basic_remotes(previous, fields),
     )
     profiles = dict(config.profiles)
     profiles[fields["name"]] = profile
@@ -310,21 +538,36 @@ def _rule_text(rules: tuple[TopicRule, ...]) -> str:
 
 def _rules(text: str) -> tuple[TopicRule, ...]:
     result = []
-    for row in text.split(";"):
-        words = shlex.split(row)
-        if not words:
-            continue
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=";")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    words: list[str] = []
+    for token in lexer:
+        if token == ";":
+            if words:
+                if len(words) > 2:
+                    raise ValueError("Each rule needs a raw topic and optional type.")
+                result.append(TopicRule(*words))
+                words = []
+        else:
+            words.append(token)
+    if words:
         if len(words) > 2:
             raise ValueError("Each rule needs a raw topic and optional type.")
         result.append(TopicRule(*words))
     return tuple(result)
 
 
-def dds_fields(policy: DdsIntent | None, bridged: bool) -> list[tuple[str, str, str]]:
-    """Keep the original form; show extra exclusions only for combined scope."""
-    mixed = bool(policy and policy.allowlist and policy.blocklist)
+def dds_fields(
+    policy: DdsIntent | None,
+    bridged: bool,
+    *,
+    configure: bool = False,
+    preview: bool = False,
+) -> list[tuple[str, str, str]]:
+    """Expose basic intent, keeping advanced DDS settings in JSON."""
     rules = (policy.allowlist or policy.blocklist) if policy else ()
-    return [
+    fields = [
         ("domain", "LAN Domain", str(policy.lan_domain) if policy else ""),
         ("lan", "LAN interface IPv4", policy.lan_interface if policy else ""),
         (
@@ -332,79 +575,110 @@ def dds_fields(policy: DdsIntent | None, bridged: bool) -> list[tuple[str, str, 
             "Loopback Domain",
             str(policy.loopback_domain) if policy else "42",
         ),
-        (
-            "bwan",
-            "Bridge WAN IPv4 (Bridged)",
-            (policy.bridge_wan_ip or "") if policy else "",
-        ),
-        (
-            "lwan",
-            "Local WAN IPv4 (Bridged)",
-            (policy.local_wan_ip or "") if policy else "",
-        ),
-        ("arch", "Bridge architecture: amd64 / arm64", ""),
-        (
-            "filter",
-            "Filtering: all / allowlist / blocklist",
-            policy.filtering if policy else "",
-        ),
-        ("rules", "Rules: raw topic [type]; separate by ;", _rule_text(rules)),
-        *(
+    ]
+    if bridged and not preview:
+        fields.extend(
             [
                 (
-                    "blocked",
-                    "Block rules: raw topic [type]; separate by ;",
-                    _rule_text(policy.blocklist),
-                )
+                    "bwan",
+                    "Bridge WAN IPv4",
+                    (policy.bridge_wan_ip or "") if policy else "",
+                ),
+                (
+                    "lwan",
+                    "Local WAN IPv4",
+                    (policy.local_wan_ip or "") if policy else "",
+                ),
             ]
-            if mixed
-            else []
-        ),
-        ("trigger", "reader / any", policy.trigger if policy else "reader"),
-        (
-            "reclaim",
-            "Enable reclaim only for confirmed stable VOLATILE exact rules? yes/no",
-            "no",
-        ),
-        ("isolated", "Confirmed isolated source and traffic budget? type yes", ""),
-    ]
+        )
+    if bridged and not configure:
+        fields.append(("arch", "Bridge architecture", ""))
+    if not preview and not (policy and policy.allowlist and policy.blocklist):
+        fields.extend(
+            [
+                ("filter", "Filtering", policy.filtering if policy else ""),
+                ("rules", "Raw topic [type]; use ;", _rule_text(rules)),
+            ]
+        )
+    if not preview:
+        fields.append(("trigger", "Trigger", policy.trigger if policy else "reader"))
+    if not configure:
+        if policy and policy.reclaim and not preview:
+            fields.append(
+                (
+                    "reclaim",
+                    "Confirm stable VOLATILE exact rules for configured reclaim",
+                    "no",
+                )
+            )
+        fields.append(("isolated", "Confirm isolated source and traffic budget", "no"))
+    return fields
 
 
 def dds_candidate(
-    previous: DdsIntent | None, fields: dict[str, str], *, preview: bool, bridged: bool
+    previous: DdsIntent | None,
+    fields: dict[str, str],
+    *,
+    preview: bool,
+    bridged: bool,
+    configure: bool = False,
 ) -> DdsIntent:
-    """Convert the UI's edited intent, preserving untouched DDS QoS and limits."""
-    if fields["isolated"] != "yes":
+    """Edit basic fields without silently changing advanced DDS intent."""
+    if not configure and fields["isolated"] != "yes":
         raise ValueError("Isolation and traffic budget must be confirmed.")
-    mode = fields["filter"] or ("all" if preview else "")
+    mode = fields.get(
+        "filter", previous.filtering if previous else "all" if preview else ""
+    )
     choice(mode, "all", "allowlist", "blocklist")
-    if bridged:
+    if bridged and not configure:
         choice(fields["arch"], "amd64", "arm64")
-    rules = _rules(fields["rules"])
-    exclusions = _rules(fields.get("blocked", ""))
-    if mode == "allowlist" and "blocked" not in fields and previous is not None:
-        # Switching a previously blocked scope to allowlist must not silently
-        # discard the original exclusions. The effective scope confirmation
-        # presents the retained rules before any operation is started.
-        exclusions = previous.blocklist
+        if not preview and (not fields["bwan"] or not fields["lwan"]):
+            raise ValueError("Bridged DDS requires both WAN interface addresses.")
+    if (
+        previous
+        and previous.allowlist
+        and previous.blocklist
+        and mode != previous.filtering
+    ):
+        raise OperationError(
+            ErrorCode.INVALID_CONFIG,
+            "Change mixed filtering mode in the configuration file.",
+        )
+    original_rules = (previous.allowlist or previous.blocklist) if previous else ()
+    rules = (
+        original_rules
+        if "rules" not in fields or fields["rules"] == _rule_text(original_rules)
+        else _rules(fields["rules"])
+    )
+    exclusions = previous.blocklist if previous and mode == "allowlist" else ()
     if mode == "blocklist":
-        exclusions = tuple(dict.fromkeys((*rules, *exclusions)))
+        exclusions = rules
     if mode == "all" and (rules or exclusions):
         raise OperationError(
             ErrorCode.INVALID_CONFIG, "Clear all rules before selecting all"
         )
+    reclaim = previous.reclaim if previous else False
+    if reclaim and not preview and not configure and fields.get("reclaim") != "yes":
+        raise ValueError(
+            "Configured reclaim needs explicit confirmation; disable it in JSON if not wanted."
+        )
+    base = previous or DdsIntent(int(fields["domain"]), fields["lan"])
     policy = replace(
-        previous or DdsIntent(int(fields["domain"]), fields["lan"]),
+        base,
         lan_domain=int(fields["domain"]),
         lan_interface=fields["lan"],
         loopback_domain=int(fields["loopback"]),
-        bridge_wan_ip=fields["bwan"] or None,
-        local_wan_ip=fields["lwan"] or None,
+        bridge_wan_ip=(fields["bwan"] or None)
+        if bridged and not preview
+        else base.bridge_wan_ip,
+        local_wan_ip=(fields["lwan"] or None)
+        if bridged and not preview
+        else base.local_wan_ip,
         filtering=mode,
         allowlist=rules if mode == "allowlist" else (),
         blocklist=exclusions,
-        trigger=fields["trigger"],
-        reclaim=not preview and yes(fields["reclaim"]),
+        trigger=fields.get("trigger", base.trigger),
+        reclaim=reclaim and not preview,
     )
     validate_dds(policy)
     return policy
@@ -429,7 +703,7 @@ def internet_candidate(fields: dict[str, str]) -> InternetSpec:
     spec = InternetSpec(
         fields["mode"],
         int(fields["port"]),
-        int(fields["reverse"]),
+        int(fields["reverse_port"]),
         fields["host"],
         confirmed,
         confirmed,
@@ -448,8 +722,8 @@ def transfer_candidate(fields: dict[str, str], direction: str) -> TransferSpec:
         int(fields["size"]),
         int(fields["space"]),
         fields["stable"] == "yes",
-        overwrite=yes(fields["overwrite"]),
-        hardlink_confirmed=fields["link"] == "yes",
+        overwrite=yes(fields.get("overwrite", "no")),
+        hardlink_confirmed=fields.get("link") == "yes",
         resume=yes(fields["resume"]),
     )
     validate_transfer(spec, direction)

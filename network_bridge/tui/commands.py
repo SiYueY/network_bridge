@@ -5,7 +5,7 @@ import shlex
 COMMANDS = {
     "/connect": "Select a saved profile",
     "/config": "list / save / load / delete",
-    "/dds": "preview / start / stop / topics / env",
+    "/dds": "preview / start / stop / topics / env / config",
     "/tcp": "add / remove / list; transparent unavailable",
     "/internet": "start / stop / uri",
     "/shell": "target / local / external",
@@ -26,7 +26,14 @@ def parse(text: str) -> tuple[str, ...]:
     command, rest = args[0], args[1:]
     choices = {
         "/config": {"list": 0, "save": 1, "load": 1, "delete": 1},
-        "/dds": {"preview": 0, "start": 0, "stop": 0, "topics": 0, "env": 0},
+        "/dds": {
+            "preview": 0,
+            "start": 0,
+            "stop": 0,
+            "topics": 0,
+            "env": 0,
+            "config": 0,
+        },
         "/tcp": {"add": 0, "remove": 1, "stop": 1, "list": 0, "start": 0},
         "/internet": {"start": 0, "stop": 0, "uri": 0},
     }
@@ -41,6 +48,29 @@ def parse(text: str) -> tuple[str, ...]:
     return args
 
 
-def complete(text: str) -> str | None:
-    matches = [cmd for cmd in COMMANDS if cmd.startswith(text)]
-    return matches[0] + " " if len(matches) == 1 else None
+def suggestions(
+    text: str, profiles: tuple[str, ...], targets: tuple[str, ...]
+) -> tuple[str, ...]:
+    """Suggest only existing command tokens and configured names."""
+    if not text.startswith("/"):
+        return ()
+    subcommands = {
+        "/config": ("list", "load", "save", "delete"),
+        "/dds": ("preview", "start", "stop", "topics", "env", "config"),
+        "/tcp": ("add", "remove", "list", "start", "stop"),
+        "/internet": ("start", "stop", "uri"),
+        "/connect": profiles,
+        "/shell": ("local", "external", *targets),
+        "/files": targets,
+    }
+    candidates = list(COMMANDS)
+    for command, words in subcommands.items():
+        candidates.extend(f"{command} {shlex.quote(word)}" for word in words)
+    candidates.extend(
+        f"/config {action} {shlex.quote(name)}"
+        for action in ("load", "save", "delete")
+        for name in profiles
+    )
+    if text in candidates:
+        return ()
+    return tuple(c for c in candidates if c.startswith(text))

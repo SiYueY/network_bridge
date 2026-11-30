@@ -43,7 +43,7 @@ Authoritative documents:
 [Development Plan](https://app.notion.com/p/426da2b2a80f81a4ad92fbe39c47309b).
 
 Baselines: NB-ARCH-20261128-R9, NB-DD-20261128-D6,
-NB-DEV-20261128-R5, NB-UI-20261128-R1.
+NB-DEV-20261128-R5, Main R7 / Unified Dialog R4.
 
 In the source repository:
 
@@ -58,6 +58,22 @@ For source-mode DDS, place the two independently verified AppImages under
 `network_bridge/tools/ddsrouter/` (ignored by Git). Follow AGENTS.md and
 docs/coding-standards.md. Opt-in integration scripts require isolated lab
 fixtures; do not run them against live robot networks.
+
+## Configuration and TUI
+
+The network button opens basic profile configuration. For advanced DDS QoS,
+WAN ports, complex rules, SSH identities or multiple Remotes, edit the actual
+JSON configuration file (its path is shown in /help and the profile menu).
+Load the profile explicitly to read changes; active resources are not
+reconfigured implicitly. The TUI preserves advanced values when saving basic
+fields and refuses to overwrite a file changed since its last read.
+
+The production layout requires at least 80×24 terminal cells; larger terminals
+keep the same centered layout. Run focused UI checks with:
+
+```bash
+uv run --locked python -m unittest discover -s tests -p 'test_tui.py' -v
+```
 
 ## Build a portable candidate
 
