@@ -34,9 +34,12 @@ main() {
     esac
   done < <(git ls-files -z --cached --others --exclude-standard)
 
+  # Verify the committed lock against the canonical registry; developer-local
+  # mirror policy may still be used for ordinary downloads.
+  UV_DEFAULT_INDEX=https://pypi.org/simple uv lock --check
   if ((${#python_files[@]})); then
-    uv run --locked ruff check --no-cache -- "${python_files[@]}"
-    uv run --locked ruff format --check --no-cache -- "${python_files[@]}"
+    uv run --frozen ruff check --no-cache -- "${python_files[@]}"
+    uv run --frozen ruff format --check --no-cache -- "${python_files[@]}"
     for tool in python3.10 python3.12; do
       "$tool" -B -c 'import ast, pathlib, sys; [ast.parse(pathlib.Path(p).read_bytes(), filename=p) for p in sys.argv[1:]]' "${python_files[@]}"
     done

@@ -5,6 +5,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,7 +13,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-COMMIT = "ba5f358801d8114be035cfbf8a140e00725154cc"
+DDS_ROUTER_SOURCE_COMMIT = "ba5f358801d8114be035cfbf8a140e00725154cc"
 
 
 def digest(path: Path) -> str:
@@ -86,6 +87,8 @@ def build(args: argparse.Namespace) -> None:
                     "uv",
                     "export",
                     "--locked",
+                    "--default-index",
+                    "https://pypi.org/simple",
                     "--no-dev",
                     "--no-emit-project",
                     "--format",
@@ -95,12 +98,22 @@ def build(args: argparse.Namespace) -> None:
                 check=True,
                 stdout=stream,
             )
+        expected_packages = {
+            re.sub(r"[-_.]+", "-", line.split("==", 1)[0]).lower()
+            for line in requirements.read_text().splitlines()
+            if line
+            and not line[0].isspace()
+            and not line.startswith("#")
+            and "==" in line
+        }
         command = [
             "uv",
             "pip",
             "install",
             "--target",
             str(vendor),
+            "--default-index",
+            "https://pypi.org/simple",
             "--python",
             "/usr/bin/python3",
             "--no-deps",
@@ -118,15 +131,44 @@ def build(args: argparse.Namespace) -> None:
             )
         run(*command)
         packages = {}
+        installed = {}
         for distribution in importlib.metadata.distributions(path=[str(vendor)]):
             name = distribution.metadata["Name"]
-            if distribution.read_text(
-                "WHEEL"
-            ) is None or "Root-Is-Purelib: true" not in distribution.read_text("WHEEL"):
+            wheel = distribution.read_text("WHEEL")
+            if wheel is None or "Root-Is-Purelib: true" not in wheel:
                 raise SystemExit(f"Non-pure Python dependency: {name}")
+            key = re.sub(r"[-_.]+", "-", name).lower()
+            if key in installed:
+                raise SystemExit(f"Duplicate normalized dependency: {name}")
+            installed[key] = distribution.version
             packages[name] = distribution.version
-        if len(packages) != 11 or any(p.suffix == ".so" for p in vendor.rglob("*")):
-            raise SystemExit("Unexpected runtime dependency closure.")
+        if set(installed) != expected_packages:
+            raise SystemExit(
+                "Installed runtime dependency closure differs from uv export: "
+                f"expected={sorted(expected_packages)} installed={sorted(installed)}"
+            )
+        compiled = [
+            path
+            for path in vendor.rglob("*")
+            if path.is_file() and path.suffix.lower() in {".so", ".pyd", ".dylib"}
+        ]
+        if compiled:
+            raise SystemExit(
+                "Compiled runtime dependency found: "
+                + ", ".join(str(path.relative_to(vendor)) for path in compiled[:5])
+            )
+        direct = {
+            "Textual": "8.2.8",
+            "sshuttle": "2.0.0",
+            "proxy.py": "2.4.10",
+            "ruamel.yaml": "0.19.1",
+        }
+        for name, version in direct.items():
+            key = re.sub(r"[-_.]+", "-", name).lower()
+            if installed.get(key) != version:
+                raise SystemExit(
+                    f"Missing or unexpected direct runtime dependency: {name}"
+                )
         bin_dir = vendor / "bin"
         if bin_dir.exists():
             shutil.rmtree(bin_dir)
@@ -175,7 +217,7 @@ def build(args: argparse.Namespace) -> None:
                     "arch": arch,
                     "version": "2.3.0",
                     "build_os": "Ubuntu 22.04",
-                    "source_commit": COMMIT,
+                    "source_commit": DDS_ROUTER_SOURCE_COMMIT,
                     "sha256": sha,
                     "provenance": "Historical candidate digest matched; original CI provenance pending",
                 }
@@ -188,6 +230,7 @@ exec /usr/bin/python3 -I -B -c 'import sys; from pathlib import Path; root=Path(
 """)
         launcher.chmod(0o755)
         shutil.copy2(ROOT / "README.md", release / "README.md")
+        shutil.copy2(ROOT / "LICENSE", release / "LICENSE")
         files = {
             str(p.relative_to(release)): {"sha256": digest(p), "size": p.stat().st_size}
             for p in sorted(release.rglob("*"))
@@ -199,13 +242,14 @@ exec /usr/bin/python3 -I -B -c 'import sys; from pathlib import Path; root=Path(
             "status": "development-candidate",
             "source_head": source_head,
             "uv_lock_sha256": digest(ROOT / "uv.lock"),
+            "dependency_registry": "https://pypi.org/simple",
             "dependencies": packages,
             "artifacts": artifacts,
             "files": files,
             "limitations": [
-                "Transparent TCP disabled; complete S6-00 blocked",
-                "ARM64 and field qualification pending",
-                "DDS original CI provenance pending",
+                "Transparent TCP disabled; ordinary-user sudo/NAT qualification pending",
+                "Ubuntu 24.04, real ARM64, Wi-Fi/mixed-path, and field qualification pending",
+                "DDS Router original CI provenance pending",
             ],
         }
         (release / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

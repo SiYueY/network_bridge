@@ -15,10 +15,7 @@ dev = ["ruff==0.17.6"]
 
 [tool.uv]
 package = false
-
-[[tool.uv.index]]
-url = "https://pypi.tuna.tsinghua.edu.cn/simple"
-default = true
+constraint-dependencies = ["platformdirs==4.12.4"]
 
 [tool.ruff]
 target-version = "py310"

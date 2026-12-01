@@ -29,11 +29,18 @@ Formal dependency provenance, licenses, portable assembly, and platform
 qualification are PS-05 work.
 
 ```bash
-uv sync --locked
-uv run --locked python -m network_bridge
-uv run --locked python -m unittest discover -s tests -p 'test_*.py' -v
+UV_DEFAULT_INDEX=https://pypi.org/simple uv lock --check
+uv sync --frozen
+uv run --frozen python -m network_bridge
+uv run --frozen python -m unittest discover -s tests -p 'test_*.py' -v
 ./scripts/check.sh
 ```
+
+The committed lock is canonicalized against standard PyPI. A developer may
+still configure a local mirror in the environment; routine development uses
+the reviewed lock with `--frozen`, while the lock check and release assembly
+explicitly use the canonical registry so machine-local mirror policy cannot
+rewrite project provenance.
 
 ## Configuration
 
