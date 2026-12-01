@@ -1,57 +1,98 @@
-Screen { background: #17191c; color: #e0e5e9; align: center middle; }
-#workspace { width: 80; height: 18; padding: 1 1; layers: base overlay; }
-#resize-message { display: none; width: 100%; height: auto; text-align: center; color: #dfbf8c; }
-#header, #bar { width: 76; height: 1; margin: 0 1; }
+Screen {
+    background: #17191c;
+    color: #e0e5e9;
+    align: center middle;
+}
+#workspace { width: 76; height: 22; layers: base overlay; }
+#resize-message {
+    display: none;
+    width: 100%;
+    height: auto;
+    text-align: center;
+    color: #dfbf8c;
+}
+#header, #bar { width: 76; height: 1; }
 #heading { width: 20; height: 1; }
-#global-status { width: 22; height: 1; text-align: center; color: #dfbf8c; }
-#profile { width: 29; height: 1; text-align: right; color: #929ca6; }
-.gap1 { width: 1; height: 1; }
-#network, #bridge { width: 78; border: round #566470; border-title-color: #929ca6; border-title-align: left; border-title-style: none; }
+#global-status { width: 24; height: 1; text-align: center; color: #dfbf8c; }
+#config-name { width: 28; height: 1; text-align: right; color: #929ca6; }
+#network, #bridge {
+    width: 76;
+    border: round #566470;
+    border-title-color: #929ca6;
+    border-title-align: left;
+    border-title-style: none;
+}
 #network { height: 6; align: center middle; }
 #network .host { width: 16; height: 4; content-align: center middle; }
-#network .edge { width: 12; height: 4; color: #929ca6; }
-#bridge { height: 8; padding: 0 3; }
+#network .edge { width: 12; height: 4; color: #929ca6; content-align: center middle; }
+#bridge { height: 8; padding: 0 2; }
 .feature { width: 70; height: 1; text-align: left; content-align: left middle; }
-#bridge-spacer { width: 70; height: 1; }
-Button { min-width: 0; min-height: 0; height: 1; border: none; padding: 0; margin: 0; background: transparent; color: #e0e5e9; }
+Button {
+    min-width: 0;
+    min-height: 0;
+    height: 1;
+    border: none;
+    padding: 0;
+    margin: 0;
+    background: transparent;
+    color: #e0e5e9;
+}
 Button.-style-default { text-style: none; tint: transparent; background-tint: transparent; }
-Button.-style-default:focus { background: #293b40; text-style: none; background-tint: transparent; }
+Button.-style-default:focus { background: #293b40; text-style: none; }
 Button.-style-default:hover { background: #303840; text-style: none; }
-Button.-style-default.-active { background: #49676c; text-style: none; tint: transparent; }
-Button.icon-control { width: 4; height: 1; }
-Button.icon-control.-style-default, Button.icon-control.-style-default:hover, Button.icon-control.-style-default:focus, Button.icon-control.-style-default.-active { background: transparent; background-tint: transparent; tint: transparent; text-style: none; color: #9bbfc2; border: none; }
+Button.-style-default.-active { background: #49676c; text-style: none; }
+Button.icon-control {
+    width: 4;
+    height: 1;
+    color: #9bbfc2;
+    background: transparent;
+}
 #settings { width: 3; }
-Input { height: 1; min-height: 0; border: none; padding: 0 1; background: #252a2e; color: #e0e5e9; text-style: none; background-tint: transparent; }
-Input:focus { border: none; background: #293034; background-tint: transparent; }
-Input > .input--cursor { color: #17191c; background: #9bbfc2; text-style: none; }
-Input > .input--selection { color: #e0e5e9; background: #364b51; text-style: none; }
+#connect { width: 4; }
+Input {
+    height: 1;
+    min-height: 0;
+    border: none;
+    padding: 0 1;
+    background: #252a2e;
+    color: #e0e5e9;
+}
+Input:focus { border: none; background: #293034; }
+Input > .input--cursor { color: #17191c; background: #9bbfc2; }
+Input > .input--selection { color: #e0e5e9; background: #364b51; }
 Input > .input--placeholder { color: #929ca6; }
-#command { width: 67; }
-#suggestions { display: none; layer: overlay; position: absolute; width: 67; height: 6; border: round #566470; background: #17191c; }
-ModalScreen { align: center middle; background: #17191c 75%; }
-.dialog { width: 78; height: 16; border: round #566470; border-title-color: #929ca6; border-title-align: left; border-title-style: none; padding: 0 1; background: #17191c; color: #e0e5e9; }
-.dialog-body { width: 74; height: 13; scrollbar-gutter: stable; overflow-x: hidden; overflow-y: auto; }
-.dialog-group { width: 73; height: auto; border: round #566470; padding: 0 2; }
-.dialog .field-row { width: 67; height: auto; min-height: 1; }
-.dialog .field-label { width: 24; height: auto; }
-.dialog .field-gap { width: 2; height: 1; }
-.dialog Input, .dialog Select { width: 41; height: 1; }
-.dialog SelectCurrent { background: #252a2e; border: none; padding: 0 1; height: 1; }
-.dialog Select:focus SelectCurrent { background: #293034; }
-.dialog Checkbox { width: 67; height: auto; border: none; padding: 0; background: transparent; }
-.dialog Checkbox:focus { background: #293b40; background-tint: transparent; }
-.dialog .muted { width: 67; height: auto; color: #929ca6; }
-.dialog .actions { width: 73; height: 1; align-horizontal: right; }
-.dialog .actions Button { height: 1; width: auto; padding: 0 1; margin: 0 0 0 2; background: #303840; text-style: none; tint: transparent; }
-.dialog .actions Button.-primary { background: #293b40; }
-.dialog .actions Button:focus { background: #52676d; text-style: none; }
-.dialog .actions Button:disabled { opacity: 45%; }
-VerticalScroll, SelectionList, OptionList { scrollbar-color: #566470; scrollbar-color-hover: #82919e; scrollbar-color-active: #9bbfc2; scrollbar-background: #252a2e; scrollbar-size-vertical: 1; }
-#topic-search { width: 73; }
-#topics-list { width: 73; height: 10; background: #17191c; color: #e0e5e9; }
-OptionList > .option-list--option-highlighted, SelectionList > .option-list--option-highlighted { background: #293b40; color: #e0e5e9; text-style: none; }
+#command { width: 69; }
+#suggestions {
+    display: none;
+    layer: overlay;
+    position: absolute;
+    width: 69;
+    height: 6;
+    offset: 3 15;
+    border: round #566470;
+    background: #17191c;
+}
+OptionList {
+    scrollbar-color: #566470;
+    scrollbar-color-hover: #82919e;
+    scrollbar-color-active: #9bbfc2;
+    scrollbar-background: #252a2e;
+    scrollbar-size-vertical: 1;
+}
+OptionList > .option-list--option-highlighted {
+    background: #293b40;
+    color: #e0e5e9;
+    text-style: none;
+}
 
-.dialog-resize { display: none; width: 100%; height: auto; color: #dfbf8c; text-align: center; }
-.dialog-body > Static { width: 73; height: auto; }
-#form-error { display: none; color: #dfbf8c; width: 73; height: auto; }
-.dialog Input:disabled, .dialog Select:disabled { opacity: 45%; }
+/* Unified Dialog R4 geometry retained for PS-04: one 72 × 18 dialog only. */
+ModalScreen { align: center middle; background: #17191c 75%; }
+.dialog {
+    width: 72;
+    height: 18;
+    border: round #566470;
+    background: #17191c;
+    color: #e0e5e9;
+}
+.dialog-body { width: 68; height: 15; overflow-x: hidden; overflow-y: auto; }
+.dialog .actions { width: 68; height: 1; align-horizontal: right; }

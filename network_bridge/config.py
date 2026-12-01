@@ -1,31 +1,59 @@
-"""Strict JSON v1 persisted intent; no authorization or network side effects."""
+"""Single YAML configuration with strict schema validation and atomic saves."""
 
-import json
+from __future__ import annotations
+
+import copy
+import hashlib
 import os
 import re
 import stat
-from dataclasses import fields, is_dataclass
+import tempfile
+from collections.abc import Mapping as MappingABC
+from dataclasses import dataclass, fields, is_dataclass
 from ipaddress import IPv4Address
 from pathlib import Path
 from types import UnionType
-from typing import TypeVar, cast, get_args, get_origin
+from typing import TypeVar, cast, get_args, get_origin, get_type_hints
+
+from ruamel.yaml import YAML
+from ruamel.yaml.events import DocumentStartEvent
 
 from network_bridge.model import (
     Builtin,
     Config,
     DdsIntent,
     ErrorCode,
+    FileIntent,
     Host,
     InternetIntent,
+    NetworkConfig,
     OperationError,
-    Profile,
+    TcpIntent,
     TopicRule,
 )
-from network_bridge.recovery import atomic_private_write
 from network_bridge.transparent import scope_bounds
 
 MAX_BYTES = 1024 * 1024
+MAX_DEPTH = 32
 T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class FileStamp:
+    """Observed file identity plus the round-trip document used for safe saves."""
+
+    path: Path
+    device: int
+    inode: int
+    mtime_ns: int
+    size: int
+    digest: str
+    document: object
+
+
+def default_path() -> Path:
+    root = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    return root / "network-bridge" / "config.yaml"
 
 
 def _invalid(message: str) -> OperationError:
@@ -37,28 +65,50 @@ def _require(condition: bool, message: str) -> None:
         raise _invalid(message)
 
 
-def _pairs(pairs: list[tuple[str, object]]) -> dict:
-    result = {}
-    for key, value in pairs:
-        _require(key not in result, "Duplicate JSON key")
-        result[key] = value
-    return result
+def _yaml() -> YAML:
+    yaml = YAML(typ="rt", pure=True)
+    yaml.allow_duplicate_keys = False
+    yaml.preserve_quotes = True
+    yaml.width = 100
+    return yaml
 
 
-def _constant(value: str) -> None:
-    raise _invalid("Non-finite JSON number")
+def _scan_yaml(text: str) -> None:
+    """Reject unsupported YAML graph features before object construction."""
 
-
-def _string(value: str, limit: int = 1024) -> bool:
     try:
-        length = len(value.encode("utf-8"))
-    except UnicodeError:
-        return False
-    return (
-        bool(value)
-        and length <= limit
-        and all(ord(c) >= 32 and not 127 <= ord(c) <= 159 for c in value)
-    )
+        events = list(_yaml().parse(text))
+    except Exception as exc:
+        raise _invalid("Cannot parse YAML configuration") from exc
+    documents = 0
+    for event in events:
+        if isinstance(event, DocumentStartEvent):
+            documents += 1
+            if event.version is not None and tuple(event.version) != (1, 2):
+                raise _invalid("Only YAML 1.2 is supported")
+        if getattr(event, "anchor", None) is not None:
+            raise _invalid("YAML anchors and aliases are not supported")
+        if getattr(event, "tag", None) is not None:
+            raise _invalid("Explicit YAML tags are not supported")
+        if type(event).__name__ == "AliasEvent":
+            raise _invalid("YAML anchors and aliases are not supported")
+    _require(documents == 1, "Exactly one YAML document is required")
+
+
+def _plain(value: object, depth: int = 0) -> object:
+    _require(depth <= MAX_DEPTH, "Configuration nesting is too deep")
+    if value is None or type(value) in {str, int, bool}:
+        return value
+    if isinstance(value, MappingABC):
+        result: dict[str, object] = {}
+        for key, item in value.items():
+            _require(type(key) is str, "Configuration keys must be strings")
+            _require(key not in result, "Duplicate YAML key")
+            result[key] = _plain(item, depth + 1)
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_plain(item, depth + 1) for item in value]
+    raise _invalid("Unsupported YAML value type")
 
 
 def _decode(kind: type[T], value: object, name: str) -> T:
@@ -66,83 +116,84 @@ def _decode(kind: type[T], value: object, name: str) -> T:
     if origin is UnionType:
         if value is None and type(None) in args:
             return cast(T, None)
-        return _decode(next(t for t in args if t is not type(None)), value, name)
+        choices = [item for item in args if item is not type(None)]
+        _require(len(choices) == 1, f"Unsupported schema union: {name}")
+        return _decode(choices[0], value, name)
     if origin is tuple:
         if get_origin(args[0]) is tuple:
-            _require(type(value) is dict and len(value) <= 64, f"Invalid {name}")
+            _require(type(value) is dict, f"Expected mapping: {name}")
+            entry_args = get_args(args[0])
             return cast(
                 T,
                 tuple(
-                    (_name(k), _decode(get_args(args[0])[1], v, name))
-                    for k, v in value.items()
+                    (_name(key), _decode(entry_args[1], item, name))
+                    for key, item in value.items()
                 ),
             )
-        limit = {
-            "allowlist": 1024,
-            "blocklist": 1024,
-            "builtin_topics": 256,
-            "ranges": 256,
-            "mappings": 16,
-        }[name]
-        _require(type(value) is list and len(value) <= limit, f"Invalid {name}")
+        _require(type(value) is list, f"Expected list: {name}")
         return cast(T, tuple(_decode(args[0], item, name) for item in value))
     if is_dataclass(kind):
         _require(type(value) is dict, f"Expected object: {name}")
-        schema = {f.name: f.type for f in fields(kind)}
+        hints = get_type_hints(kind)
+        schema = {field.name: hints[field.name] for field in fields(kind)}
         _require(not (value.keys() - schema.keys()), f"Unknown field in {name}")
         try:
-            return kind(**{k: _decode(schema[k], v, k) for k, v in value.items()})
+            return kind(
+                **{key: _decode(schema[key], item, key) for key, item in value.items()}
+            )
         except TypeError as exc:
             raise _invalid(f"Missing field in {name}") from exc
     _require(type(value) is kind, f"Invalid type: {name}")
     if kind is str:
-        limit = 4096 if name in {"name", "type", "identity_file"} else 1024
-        _require(_string(value, limit), f"Invalid string: {name}")
+        _require(_string(value), f"Invalid string: {name}")
     return cast(T, value)
 
 
 def _name(value: str) -> str:
-    _require(type(value) is str and len(value) <= 64 and _string(value), "Invalid name")
+    _require(
+        type(value) is str and 1 <= len(value) <= 64 and _string(value), "Invalid name"
+    )
     return value
+
+
+def _string(value: str) -> bool:
+    return bool(value) and all(
+        ord(char) >= 32 and not 127 <= ord(char) <= 159 for char in value
+    )
 
 
 def _encode(value: object) -> object:
     if is_dataclass(value):
-        return {f.name: _encode(getattr(value, f.name)) for f in fields(value)}
+        result = {
+            field.name: _encode(getattr(value, field.name)) for field in fields(value)
+        }
+        if isinstance(value, NetworkConfig):
+            result["remotes"] = {
+                name: _encode(remote) for name, remote in value.remotes
+            }
+        return result
     if isinstance(value, tuple):
         return [_encode(item) for item in value]
     return value
 
 
-def _document(config: Config) -> dict:
-    result = cast(dict[str, object], _encode(config))
-    _require(
-        len(dict(config.profiles)) == len(config.profiles), "Duplicate Profile name"
-    )
-    for _, profile in config.profiles:
-        _require(
-            len(dict(profile.remotes)) == len(profile.remotes), "Duplicate Remote name"
-        )
-    result["profiles"] = {
-        name: {
-            **cast(dict[str, object], _encode(profile)),
-            "remotes": dict(cast(list[tuple[str, object]], _encode(profile.remotes))),
-        }
-        for name, profile in config.profiles
-    }
-    return result
+def _document(config: Config) -> dict[str, object]:
+    return cast(dict[str, object], _encode(config))
 
 
 def _port(value: int | None) -> None:
-    _require(value is None or 1 <= value <= 65535, "Invalid port")
+    _require(
+        value is None or (type(value) is int and 1 <= value <= 65535), "Invalid port"
+    )
 
 
 def _ip(value: str | None) -> None:
-    if value is not None:
-        try:
-            IPv4Address(value)
-        except ValueError as exc:
-            raise _invalid("Invalid IPv4 address") from exc
+    if value is None:
+        return
+    try:
+        IPv4Address(value)
+    except ValueError as exc:
+        raise _invalid("Invalid IPv4 address") from exc
 
 
 def _host(host: Host | None) -> None:
@@ -161,192 +212,320 @@ def _host(host: Host | None) -> None:
 
 
 def _exact(rule: TopicRule | Builtin) -> bool:
-    return rule.type is not None and not any(c in rule.name + rule.type for c in "*?[]")
+    return rule.type is not None and not any(
+        char in rule.name + rule.type for char in "*?[]"
+    )
 
 
-def validate_dds(d: DdsIntent) -> None:
-    """Validate DDS intent independently from runtime facts."""
-    d = _decode(DdsIntent, _encode(d), "dds")
+def validate_dds(intent: DdsIntent) -> None:
     _require(
-        0 <= d.lan_domain <= 232
-        and 0 <= d.loopback_domain <= 232
-        and d.lan_domain != d.loopback_domain,
+        0 <= intent.lan_domain <= 232
+        and 0 <= intent.loopback_domain <= 232
+        and intent.lan_domain != intent.loopback_domain,
         "Invalid DDS domains",
     )
-    for ip in (d.lan_interface, d.bridge_wan_ip, d.local_wan_ip):
+    for ip in (intent.lan_interface, intent.bridge_wan_ip, intent.local_wan_ip):
         _ip(ip)
-    _port(d.bridge_wan_port)
-    _port(d.local_wan_port)
-    _require(d.filtering in {"all", "allowlist", "blocklist"}, "Invalid filtering")
-    _require(d.trigger in {"reader", "any"}, "Invalid discovery trigger")
+    _port(intent.bridge_wan_port)
+    _port(intent.local_wan_port)
+    _require(intent.filtering in {"all", "allowlist", "blocklist"}, "Invalid filtering")
+    _require(intent.trigger in {"reader", "any"}, "Invalid discovery trigger")
     _require(
-        (d.filtering == "all" and not d.allowlist and not d.blocklist)
-        or (d.filtering == "allowlist" and bool(d.allowlist))
-        or (d.filtering == "blocklist" and not d.allowlist and bool(d.blocklist)),
+        (intent.filtering == "all" and not intent.allowlist and not intent.blocklist)
+        or (
+            intent.filtering == "allowlist"
+            and bool(intent.allowlist)
+            and not intent.blocklist
+        )
+        or (
+            intent.filtering == "blocklist"
+            and not intent.allowlist
+            and bool(intent.blocklist)
+        ),
         "Inconsistent DDS rules",
     )
     _require(
-        d.history_depth is None or 1 <= d.history_depth <= 5000, "Invalid history depth"
+        intent.history_depth is None or intent.history_depth > 0,
+        "Invalid history depth",
     )
-    _require(d.threads is None or 1 <= d.threads <= 16, "Invalid threads")
+    _require(intent.threads is None or intent.threads > 0, "Invalid threads")
     _require(
-        not d.reclaim
+        not intent.reclaim
         or (
-            d.trigger == "reader"
-            and d.filtering == "allowlist"
-            and not d.builtin_topics
-            and all(_exact(r) for r in d.allowlist)
+            intent.trigger == "reader"
+            and intent.filtering == "allowlist"
+            and not intent.builtin_topics
+            and all(_exact(rule) for rule in intent.allowlist)
         ),
         "Invalid reclaim scope",
     )
-    for b in d.builtin_topics:
+    for builtin in intent.builtin_topics:
         _require(
-            _exact(b)
-            and b.reliability in {"reliable", "best_effort"}
-            and b.durability in {"volatile", "transient_local"}
-            and 1 <= b.history_depth <= 5000,
+            _exact(builtin)
+            and builtin.reliability in {"reliable", "best_effort"}
+            and builtin.durability in {"volatile", "transient_local"}
+            and builtin.history_depth > 0,
             "Invalid Builtin QoS",
         )
 
 
-def _profile(p: Profile) -> None:
-    _require(p.topology in {"direct", "bridged"}, "Invalid topology")
+def _target(
+    network: NetworkConfig, name: str | None, *, require_ssh: bool = False
+) -> None:
+    if name is None:
+        return
+    remotes = dict(network.remotes)
+    if name == "bridge":
+        _require(
+            network.topology == "bridged" and network.bridge is not None,
+            "Unknown target",
+        )
+        return
+    _require(name in remotes, "Unknown target")
+    if require_ssh:
+        _require(remotes[name].ssh is not None, "Target has no SSH endpoint")
+
+
+def _validate_config(config: Config) -> None:
+    _require(config.schema_version == 1, "Unsupported schema version")
+    network = config.network
+    _require(network.topology in {"direct", "bridged"}, "Invalid topology")
     _require(
-        (p.topology == "bridged") == (p.bridge is not None), "Bridge/topology mismatch"
+        (network.topology == "bridged") == (network.bridge is not None),
+        "Bridge/topology mismatch",
     )
-    _host(p.bridge)
-    remotes = dict(p.remotes)
+    _host(network.bridge)
+    _require(
+        len(dict(network.remotes)) == len(network.remotes), "Duplicate Remote name"
+    )
+    remotes = dict(network.remotes)
     _require(not (remotes.keys() & {"bridge", "local"}), "Reserved Remote name")
-    for r in remotes.values():
-        _ip(r.address)
-        _host(r.ssh)
-    targets = set(remotes)
-    if p.bridge:
-        targets.add("bridge")
+    for remote in remotes.values():
+        _ip(remote.address)
+        _host(remote.ssh)
 
-    def target(name: str | None, ssh: bool = False) -> None:
-        if name is not None:
-            _require(name in targets, "Unknown target")
-            if ssh and name != "bridge":
-                _require(remotes[name].ssh is not None, "Target has no SSH endpoint")
-
-    if p.dds:
-        validate_dds(p.dds)
-    if p.tcp:
-        target(p.tcp.ssh_target, True)
-        if p.bridge:
-            _require(p.tcp.ssh_target in {None, "bridge"}, "Invalid transparent entry")
-        elif p.tcp.ssh_target is not None:
-            _require(p.tcp.ssh_target != "bridge", "Invalid Direct entry")
-        for scope in p.tcp.ranges:
+    if config.dds is not None:
+        validate_dds(config.dds)
+    if config.tcp is not None:
+        tcp: TcpIntent = config.tcp
+        _target(network, tcp.ssh_target, require_ssh=True)
+        if network.topology == "bridged":
+            _require(tcp.ssh_target in {None, "bridge"}, "Invalid transparent entry")
+        elif tcp.ranges:
+            _require(
+                tcp.ssh_target not in {None, "bridge"},
+                "Direct transparent entry required",
+            )
+        for scope in tcp.ranges:
             try:
                 scope_bounds(scope)
             except OperationError as exc:
                 raise _invalid("Unsupported transparent range") from exc
-        for m in p.tcp.mappings:
-            target(m.ssh_target, True)
-            _require(m.direction in {"local", "reverse"}, "Invalid mapping direction")
-            _ip(m.destination_host)
-            _port(m.destination_port)
-            _port(m.listen_port)
-    if p.internet:
-        i: InternetIntent = p.internet
-        target(i.target, True)
-        _require(i.mode in {"direct", "proxy"}, "Invalid Internet mode")
+        for mapping in tcp.mappings:
+            _target(network, mapping.ssh_target, require_ssh=True)
+            _require(
+                mapping.direction in {"local", "reverse"}, "Invalid mapping direction"
+            )
+            _ip(mapping.destination_host)
+            _port(mapping.destination_port)
+            _port(mapping.listen_port)
+    if config.internet is not None:
+        internet: InternetIntent = config.internet
+        _target(network, internet.target, require_ssh=True)
+        _require(internet.mode in {"direct", "proxy"}, "Invalid Internet mode")
         _require(
-            (i.mode == "direct" and i.proxy_host is None and i.proxy_port is None)
+            (
+                internet.mode == "direct"
+                and internet.proxy_host is None
+                and internet.proxy_port is None
+            )
             or (
-                i.mode == "proxy"
-                and i.proxy_host is not None
-                and i.proxy_port is not None
+                internet.mode == "proxy"
+                and internet.proxy_host is not None
+                and internet.proxy_port is not None
             ),
             "Invalid proxy address",
         )
-        _ip(i.proxy_host)
-        _port(i.proxy_port)
-        _port(i.listen_port)
-    if p.files:
-        target(p.files.target, True)
-        _require(p.files.rate_kbit > 0, "Invalid file rate")
+        _ip(internet.proxy_host)
+        _port(internet.proxy_port)
+        _port(internet.listen_port)
+    if config.files is not None:
+        files: FileIntent = config.files
+        _target(network, files.target, require_ssh=True)
+        _require(files.rate_kbit is None or files.rate_kbit > 0, "Invalid file rate")
 
 
-def _parse(raw: dict) -> Config:
+def _parse(raw: object) -> Config:
     config = _decode(Config, raw, "root")
-    _require(config.schema_version == 1, "Unsupported schema version")
-    _require(
-        config.last_profile is None or config.last_profile in dict(config.profiles),
-        "Unknown last profile",
-    )
-    for _, profile in config.profiles:
-        _profile(profile)
+    _validate_config(config)
     return config
 
 
 def validate(config: Config) -> Config:
-    """Validate programmatic intent with the same rules as persisted JSON."""
-    return _parse(_document(config))
+    """Validate programmatic configuration without lossy mapping conversion."""
+
+    _validate_config(config)
+    return config
 
 
-def _check_file(path: Path) -> None:
-    if path.exists() or path.is_symlink():
-        st = path.lstat()
-        _require(
-            stat.S_ISREG(st.st_mode)
-            and st.st_uid == os.getuid()
-            and not st.st_mode & 0o077,
-            "Config file must be private",
-        )
-
-
-def load(path: Path) -> Config:
-    """Read a private configuration without creating or changing it."""
-    _private_directory_existing(path.parent)
-    _check_file(path)
+def _check_parent(path: Path) -> None:
+    _require(path.is_absolute(), "Configuration path must be absolute")
+    parent = path.parent
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            st = os.fstat(stream.fileno())
-            _require(
-                stat.S_ISREG(st.st_mode)
-                and st.st_uid == os.getuid()
-                and not st.st_mode & 0o077,
-                "Unsafe config file",
-            )
-            data = stream.read(MAX_BYTES + 1)
-        _require(len(data) <= MAX_BYTES, "Config too large")
-        return _parse(
-            json.loads(
-                data.decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_constant
-            )
-        )
-    except (OSError, ValueError, UnicodeError, RecursionError) as exc:
-        raise _invalid("Cannot read valid configuration") from exc
-
-
-def _private_directory_existing(path: Path) -> None:
-    _require(
-        path.is_absolute() and not any(p.is_symlink() for p in (path, *path.parents)),
-        "Unsafe configuration path",
-    )
-    try:
-        st = path.lstat()
+        info = parent.lstat()
     except OSError as exc:
         raise _invalid("Config directory unavailable") from exc
     _require(
-        stat.S_ISDIR(st.st_mode)
-        and st.st_uid == os.getuid()
-        and not st.st_mode & 0o077,
-        "Config directory must be private",
+        stat.S_ISDIR(info.st_mode) and not parent.is_symlink(),
+        "Unsafe config directory",
     )
 
 
-def save(path: Path, config: Config) -> None:
-    """Validate, then atomically replace intent using a private temporary file."""
-    data = (
-        json.dumps(_document(validate(config)), indent=2, ensure_ascii=False) + "\n"
-    ).encode("utf-8")
-    _require(len(data) <= MAX_BYTES, "Config too large")
+def _read(path: Path) -> tuple[bytes, os.stat_result]:
+    _check_parent(path)
     try:
-        atomic_private_write(path, data)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            _require(
+                stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(),
+                "Unsafe config file",
+            )
+            data = stream.read(MAX_BYTES + 1)
     except (OSError, OperationError) as exc:
-        raise _invalid("Cannot persist private configuration") from exc
+        if isinstance(exc, OperationError):
+            raise
+        raise _invalid("Cannot read configuration") from exc
+    _require(len(data) <= MAX_BYTES, "Config too large")
+    return data, info
+
+
+def _stamp(
+    path: Path, data: bytes, info: os.stat_result, document: object
+) -> FileStamp:
+    return FileStamp(
+        path=path,
+        device=info.st_dev,
+        inode=info.st_ino,
+        mtime_ns=info.st_mtime_ns,
+        size=info.st_size,
+        digest=hashlib.sha256(data).hexdigest(),
+        document=document,
+    )
+
+
+def load(path: Path) -> tuple[Config, FileStamp]:
+    """Read one YAML file without changing it."""
+
+    path = path.expanduser().absolute()
+    data, info = _read(path)
+    try:
+        text = data.decode("utf-8")
+        _scan_yaml(text)
+        document = _yaml().load(text)
+        raw = _plain(document)
+        config = _parse(raw)
+    except (UnicodeError, RecursionError, OperationError):
+        raise
+    except Exception as exc:
+        raise _invalid("Cannot read valid configuration") from exc
+    return config, _stamp(path, data, info, document)
+
+
+def _same_file(path: Path, baseline: FileStamp) -> bool:
+    if path != baseline.path:
+        return False
+    try:
+        data, info = _read(path)
+    except OperationError:
+        return False
+    return (
+        info.st_dev == baseline.device
+        and info.st_ino == baseline.inode
+        and info.st_mtime_ns == baseline.mtime_ns
+        and info.st_size == baseline.size
+        and hashlib.sha256(data).hexdigest() == baseline.digest
+    )
+
+
+def _merge_document(target: object, source: object) -> object:
+    if isinstance(target, MappingABC) and type(source) is dict:
+        for key in list(target.keys()):
+            if key not in source:
+                del target[key]
+        for key, value in source.items():
+            if key in target:
+                target[key] = _merge_document(target[key], value)
+            else:
+                target[key] = copy.deepcopy(value)
+        return target
+    if isinstance(target, list) and type(source) is list:
+        target[:] = copy.deepcopy(source)
+        return target
+    return copy.deepcopy(source)
+
+
+def _render(config: Config, baseline: FileStamp | None) -> bytes:
+    plain = _document(validate(config))
+    document = (
+        _merge_document(copy.deepcopy(baseline.document), plain)
+        if baseline is not None
+        else plain
+    )
+    from io import StringIO
+
+    buffer = StringIO()
+    _yaml().dump(document, buffer)
+    data = buffer.getvalue().encode("utf-8")
+    _require(len(data) <= MAX_BYTES, "Config too large")
+    return data
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    _check_parent(path)
+    fd = -1
+    temporary = ""
+    try:
+        fd, temporary = tempfile.mkstemp(prefix=".network-bridge-", dir=path.parent)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb", closefd=True) as stream:
+            fd = -1
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError as exc:
+        if fd >= 0:
+            os.close(fd)
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+        raise _invalid("Cannot persist configuration") from exc
+
+
+def save(path: Path, config: Config, *, baseline: FileStamp | None = None) -> FileStamp:
+    """Atomically save the complete configuration after a conflict check."""
+
+    path = path.expanduser().absolute()
+    exists = path.exists() or path.is_symlink()
+    if exists:
+        _require(
+            baseline is not None and _same_file(path, baseline),
+            "Configuration changed or target already exists",
+        )
+    else:
+        _require(
+            baseline is None or baseline.path != path, "Configuration target changed"
+        )
+    data = _render(config, baseline if baseline and baseline.path == path else None)
+    _atomic_write(path, data)
+    saved, stamp = load(path)
+    _require(saved == validate(config), "Saved configuration verification failed")
+    return stamp

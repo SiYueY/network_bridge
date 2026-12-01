@@ -7,6 +7,7 @@ dependencies = [
     "textual==8.2.8",
     "sshuttle==2.0.0",
     "proxy.py==2.4.10",
+    "ruamel-yaml==0.19.1",
 ]
 
 [dependency-groups]
@@ -14,6 +15,10 @@ dev = ["ruff==0.17.6"]
 
 [tool.uv]
 package = false
+
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
 
 [tool.ruff]
 target-version = "py310"

@@ -1,20 +1,18 @@
-"""Parse only documented commands. No arbitrary shell execution."""
+"""Documented slash commands; input is never executed as a shell."""
 
 import shlex
 
 COMMANDS = {
-    "/connect": "Select a saved profile",
-    "/config": "list / save / load / delete",
-    "/dds": "preview / start / stop / topics / env / config",
-    "/tcp": "add / remove / list; transparent unavailable",
-    "/internet": "start / stop / uri",
-    "/shell": "target / local / external",
-    "/files": "target",
-    "/upload": "Verified single file upload",
-    "/download": "Verified single file download",
+    "/connect": "Show available capabilities",
+    "/config": "reload",
+    "/dds": "status / stop (start integration follows in PS-04)",
+    "/tcp": "status (transparent remains unavailable until qualification)",
+    "/internet": "status / stop (start integration follows in PS-04)",
+    "/shell": "Open native SSH for a configured target",
+    "/files": "Open native SFTP for a configured target",
     "/status": "Actual session state",
     "/disconnect": "Stop owned resources",
-    "/help": "Commands and prerequisites",
+    "/help": "Commands and current prerequisites",
     "/exit": "Disconnect and exit",
 }
 
@@ -24,53 +22,32 @@ def parse(text: str) -> tuple[str, ...]:
     if not args or args[0] not in COMMANDS:
         raise ValueError("Use /help for supported commands; input is not a shell.")
     command, rest = args[0], args[1:]
-    choices = {
-        "/config": {"list": 0, "save": 1, "load": 1, "delete": 1},
-        "/dds": {
-            "preview": 0,
-            "start": 0,
-            "stop": 0,
-            "topics": 0,
-            "env": 0,
-            "config": 0,
-        },
-        "/tcp": {"add": 0, "remove": 1, "stop": 1, "list": 0, "start": 0},
-        "/internet": {"start": 0, "stop": 0, "uri": 0},
-    }
-    if command in choices and rest:
-        maximum = choices[command].get(rest[0])
-        if maximum is None or len(rest) - 1 > maximum:
-            raise ValueError(f"Invalid subcommand or arguments for {command}")
-    elif command not in choices:
-        maximum = 1 if command in {"/connect", "/shell", "/files"} else 0
-        if len(rest) > maximum:
-            raise ValueError(f"Unexpected arguments for {command}")
+    if command == "/config":
+        if rest not in {(), ("reload",)}:
+            raise ValueError("Use /config reload.")
+    elif command in {"/dds", "/internet"}:
+        if len(rest) > 1 or (rest and rest[0] not in {"status", "stop"}):
+            raise ValueError(f"Unsupported {command} action during PS-03.")
+    elif command == "/tcp":
+        if rest not in {(), ("status",)}:
+            raise ValueError("Transparent TCP is not qualified; use status only.")
+    elif command in {"/shell", "/files"}:
+        if len(rest) != 1:
+            raise ValueError(f"{command} requires one configured target.")
+    elif rest:
+        raise ValueError(f"Unexpected arguments for {command}.")
     return args
 
 
-def suggestions(
-    text: str, profiles: tuple[str, ...], targets: tuple[str, ...]
-) -> tuple[str, ...]:
-    """Suggest only existing command tokens and configured names."""
+def suggestions(text: str, targets: tuple[str, ...]) -> tuple[str, ...]:
     if not text.startswith("/"):
         return ()
-    subcommands = {
-        "/config": ("list", "load", "save", "delete"),
-        "/dds": ("preview", "start", "stop", "topics", "env", "config"),
-        "/tcp": ("add", "remove", "list", "start", "stop"),
-        "/internet": ("start", "stop", "uri"),
-        "/connect": profiles,
-        "/shell": ("local", "external", *targets),
-        "/files": targets,
-    }
     candidates = list(COMMANDS)
-    for command, words in subcommands.items():
-        candidates.extend(f"{command} {shlex.quote(word)}" for word in words)
-    candidates.extend(
-        f"/config {action} {shlex.quote(name)}"
-        for action in ("load", "save", "delete")
-        for name in profiles
-    )
-    if text in candidates:
+    candidates += ["/config reload", "/dds status", "/dds stop", "/tcp status"]
+    candidates += ["/internet status", "/internet stop"]
+    for command in ("/shell", "/files"):
+        candidates.extend(f"{command} {shlex.quote(target)}" for target in targets)
+    matches = tuple(item for item in candidates if item.startswith(text))
+    if text in candidates and not any(item.startswith(text + " ") for item in matches):
         return ()
-    return tuple(c for c in candidates if c.startswith(text))
+    return matches

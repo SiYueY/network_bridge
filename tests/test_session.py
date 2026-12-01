@@ -1,214 +1,217 @@
-"""Focused request and cancellation contracts, using real readonly facts."""
-
 import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
-from network_bridge.model import Cleanup, ErrorCode, Host, OpResult, Profile, Remote
-from network_bridge.session import (
-    Confirmation,
-    LocalShellRequest,
-    MappingSpec,
-    PreparedOperation,
-    Session,
+from network_bridge.model import (
+    Cleanup,
+    Config,
+    DdsIntent,
+    ErrorCode,
+    Host,
+    Mapping,
+    NetworkConfig,
+    OperationError,
+    OpResult,
+    Remote,
+    StartupCleanupError,
 )
-from network_bridge.ssh import write_config
-from network_bridge.tcp import ForwardSpec
+from network_bridge.session import Session
+from network_bridge.ssh import ManagementCleanupError
+
+
+class FakeOwner:
+    def __init__(self, cleanup=Cleanup.CONFIRMED):
+        self.cleanup = cleanup
+        self.stopped = False
+
+    def is_alive(self):
+        return not self.stopped
+
+    async def stop(self):
+        self.stopped = self.cleanup is Cleanup.CONFIRMED
+        from network_bridge.model import OpResult
+
+        return OpResult(
+            "Stopped" if self.cleanup is Cleanup.CONFIRMED else "Unknown",
+            error_code=None
+            if self.cleanup is Cleanup.CONFIRMED
+            else ErrorCode.CLEANUP_PENDING,
+            cleanup=self.cleanup,
+        )
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
-    async def test_confirmation_and_cancel(self):
-        session = Session()
-        host = Host("127.0.0.1", "developer")
-        await session.select(Profile("direct", (("robot", Remote("127.0.0.1", host)),)))
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            path = write_config(
-                root / "ssh.conf",
-                "nb-test",
-                Host("127.0.0.1", "developer"),
-                "127.0.0.1",
-                root / "known_hosts",
-            )
-            (root / "known_hosts").write_text("fixture")
-            (root / "known_hosts").chmod(0o600)
-            spec = MappingSpec(
-                path, ForwardSpec("local", 19001, "127.0.0.1", 9000), "robot"
-            )
-            prepared = await session.prepare(spec)
-            self.assertIsInstance(prepared, PreparedOperation)
-            self.assertEqual(session.snapshot().state, "Idle")
-            self.assertEqual((await session.prepare(spec)).error_code, ErrorCode.BUSY)
-            confirmation = Confirmation(
-                prepared.request_id, prepared.session_id, prepared.scope
-            )
-            await session.cancel(prepared.request_id)
-            self.assertEqual(
-                (await session.start(prepared.request_id, confirmation)).error_code,
-                ErrorCode.CONFIRMATION_REQUIRED,
-            )
-            prepared = await session.prepare(spec)
-            confirmation = Confirmation(
-                prepared.request_id, prepared.session_id, prepared.scope
-            )
-            # A finite delayed native-owner fixture only checks the coordinator's commit step.
-            started = asyncio.Event()
-            release = asyncio.Event()
+    def make_session(self, config=None):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        config = config or Config(
+            1,
+            NetworkConfig(
+                "direct",
+                (("robot", Remote("192.0.2.2", Host("robot.test", "dev"))),),
+            ),
+            dds=DdsIntent(90, "192.0.2.1"),
+        )
+        return Session(config, root / "run", root / "tools", root / "known_hosts")
 
-            class Owner:
-                stopped = False
+    async def asyncTearDown(self):
+        if hasattr(self, "temp"):
+            self.temp.cleanup()
 
-                async def stop(self):
-                    self.stopped = True
-                    return OpResult("Stopped")
+    async def test_apply_config_blocks_active_scope_change(self):
+        session = self.make_session()
+        owner = FakeOwner()
+        with (
+            patch("network_bridge.session.artifact_path", return_value=Path("/router")),
+            patch("network_bridge.session.start_direct", AsyncMock(return_value=owner)),
+        ):
+            await session.start_dds(source_isolated=True, budget_confirmed=True)
+        changed = Config(
+            1,
+            NetworkConfig("direct", ()),
+            dds=DdsIntent(91, "192.0.2.3"),
+        )
+        with self.assertRaises(OperationError) as caught:
+            await session.apply_config(changed)
+        self.assertEqual(caught.exception.code, ErrorCode.BUSY)
+        self.assertEqual((await session.stop_dds()).cleanup, Cleanup.CONFIRMED)
+        await session.apply_config(changed)
+        self.assertEqual(session.config, changed)
 
-            owner = Owner()
+    async def test_failed_start_never_becomes_ready(self):
+        session = self.make_session()
+        with (
+            patch("network_bridge.session.artifact_path", return_value=Path("/router")),
+            patch(
+                "network_bridge.session.start_direct",
+                AsyncMock(side_effect=OperationError(ErrorCode.START_FAILED, "boom")),
+            ),
+        ):
+            with self.assertRaises(OperationError):
+                await session.start_dds(source_isolated=True, budget_confirmed=True)
+        self.assertFalse(session.snapshot().units)
+        self.assertEqual(
+            session.snapshot().last_failure.error_code, ErrorCode.START_FAILED
+        )
 
-            async def delayed(*_args):
-                started.set()
-                await release.wait()
-                return owner
-
-            with patch("network_bridge.session.start_forward", delayed):
-                task = asyncio.create_task(
-                    session.start(prepared.request_id, confirmation)
+    async def test_failed_start_retains_concrete_cleanup_owner(self):
+        session = self.make_session()
+        owner = FakeOwner(Cleanup.PENDING)
+        with (
+            patch("network_bridge.session.artifact_path", return_value=Path("/router")),
+            patch(
+                "network_bridge.session.start_direct",
+                AsyncMock(side_effect=StartupCleanupError(owner)),
+            ),
+        ):
+            with self.assertRaises(StartupCleanupError):
+                await session.start_dds(
+                    source_isolated=True,
+                    budget_confirmed=True,
                 )
-                await started.wait()
-                await session.cancel(prepared.request_id)
-                release.set()
-                result = await task
-            self.assertEqual(result.error_code, ErrorCode.CANCELED)
-            self.assertTrue(owner.stopped)
-            self.assertFalse(session.snapshot().units)
-            self.assertEqual((await session.disconnect()).cleanup, Cleanup.CONFIRMED)
 
-    async def test_repeat_stop_retains_pending_until_verified(self):
-        session = Session()
-        host = Host("127.0.0.1", "developer")
-        await session.select(Profile("direct", (("robot", Remote("127.0.0.1", host)),)))
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            known = root / "known_hosts"
-            known.write_text("fixture")
-            known.chmod(0o600)
-            path = write_config(root / "ssh.conf", "nb-test", host, "127.0.0.1", known)
-            spec = MappingSpec(
-                path, ForwardSpec("local", 19001, "127.0.0.1", 9000), "robot"
-            )
+        snapshot = session.snapshot()
+        self.assertEqual(len(snapshot.units), 1)
+        self.assertEqual(snapshot.units[0].state, "Failed")
+        self.assertEqual(snapshot.units[0].cleanup, Cleanup.PENDING)
+        self.assertTrue(snapshot.pending)
 
-            class Owner:
-                def is_alive(self):
-                    return True
+        owner.cleanup = Cleanup.CONFIRMED
+        result = await session.close()
+        self.assertEqual(result.cleanup, Cleanup.CONFIRMED)
+        self.assertFalse(session.snapshot().units)
+        self.assertFalse(session.snapshot().pending)
 
-                calls = 0
+    async def test_management_cleanup_owner_is_retried_by_close(self):
+        session = self.make_session()
+        handle = SimpleNamespace(work=Path(self.temp.name) / "management")
+        with (
+            patch(
+                "network_bridge.session.target_paths",
+                AsyncMock(return_value=(object(), object())),
+            ),
+            patch(
+                "network_bridge.session.acquire_management",
+                AsyncMock(side_effect=ManagementCleanupError(handle)),
+            ),
+        ):
+            with self.assertRaises(ManagementCleanupError):
+                await session._target("robot", interactive=False)
 
-                async def stop(self):
-                    self.calls += 1
-                    if self.calls <= 2:
-                        return OpResult(
-                            "Unknown",
-                            error_code=ErrorCode.CLEANUP_PENDING,
-                            cleanup=Cleanup.PENDING,
-                        )
-                    return OpResult("Stopped")
+        self.assertTrue(session.snapshot().pending)
+        with patch(
+            "network_bridge.session.release_management",
+            AsyncMock(return_value=OpResult("Stopped")),
+        ):
+            result = await session.close()
+        self.assertEqual(result.cleanup, Cleanup.CONFIRMED)
+        self.assertFalse(session.snapshot().pending)
 
-            owner = Owner()
+    async def test_canceled_start_reclaims_late_owner(self):
+        session = self.make_session()
+        owner = FakeOwner()
 
-            async def start_owner(*_args):
-                return owner
-
-            with patch("network_bridge.session.start_forward", start_owner):
-                prepared = await session.prepare(spec)
-                result = await session.start(
-                    prepared.request_id,
-                    Confirmation(
-                        prepared.request_id, prepared.session_id, prepared.scope
-                    ),
-                )
-            uid = result.unit_id
-            for _ in range(2):
-                stop = await session.stop(uid)
-                self.assertEqual(stop.cleanup, Cleanup.PENDING)
-                self.assertEqual(len(session.snapshot().pending), 1)
-                self.assertEqual(session.snapshot().units[0].state, "Unknown")
-            self.assertEqual((await session.stop(uid)).cleanup, Cleanup.CONFIRMED)
-            self.assertFalse(session.snapshot().pending)
-            self.assertEqual((await session.stop(uid)).state, "Stopped")
-            self.assertEqual(owner.calls, 3)
-            self.assertEqual((await session.disconnect()).cleanup, Cleanup.CONFIRMED)
-
-    async def test_stop_task_waits_only_for_operation_completion(self):
-        session = Session()
-        await session.select(Profile("direct", ()))
-        began = asyncio.Event()
-        release = asyncio.Event()
-
-        async def execute(*_args):
-            began.set()
+        async def late_owner(*_args, **_kwargs):
             try:
                 await asyncio.sleep(30)
             except asyncio.CancelledError:
-                await asyncio.sleep(0.01)
-                return OpResult("Canceled", error_code=ErrorCode.CANCELED)
+                return owner
 
-        async def caller():
-            prepared = await session.prepare(LocalShellRequest(Path("/bin/sh")))
-            result = await session.start(
-                prepared.request_id,
-                Confirmation(prepared.request_id, prepared.session_id, prepared.scope),
+        with (
+            patch("network_bridge.session.artifact_path", return_value=Path("/router")),
+            patch("network_bridge.session.start_direct", side_effect=late_owner),
+        ):
+            task = asyncio.create_task(
+                session.start_dds(source_isolated=True, budget_confirmed=True)
             )
-            await release.wait()
-            return result
+            await asyncio.sleep(0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
 
-        with patch.object(session, "_execute_task", execute):
-            owner = asyncio.create_task(caller())
-            try:
-                await began.wait()
-                uid = session.snapshot().units[0].unit_id
-                first, second = await asyncio.wait_for(
-                    asyncio.gather(session.stop(uid), session.stop(uid)), 2
-                )
-                self.assertEqual(first.error_code, ErrorCode.CANCELED)
-                self.assertEqual(second.error_code, ErrorCode.CANCELED)
-                self.assertFalse(owner.done())
-                self.assertFalse(session.snapshot().units)
-                self.assertEqual(
-                    (await session.disconnect()).cleanup, Cleanup.CONFIRMED
-                )
-            finally:
-                release.set()
-                await owner
+        self.assertTrue(owner.stopped)
+        self.assertFalse(session.snapshot().units)
 
-    async def test_disconnect_during_prepare_does_not_wait_for_caller(self):
-        session = Session()
-        await session.select(Profile("direct", ()))
-        entered = asyncio.Event()
-        facts_ready = asyncio.Event()
-        caller_release = asyncio.Event()
+    async def test_mapping_owner_and_idempotent_stop(self):
+        session = self.make_session()
+        owner = FakeOwner()
+        path = object()
+        with (
+            patch.object(session, "_target", AsyncMock(return_value=(path, None))),
+            patch(
+                "network_bridge.session.start_forward", AsyncMock(return_value=owner)
+            ),
+        ):
+            uid = await session.add_mapping(
+                Mapping("local", "robot", "127.0.0.1", 8000, 18000)
+            )
+        self.assertTrue(uid.startswith("mapping-"))
+        self.assertEqual(session.snapshot().units[0].kind, "mapping")
+        self.assertEqual((await session.remove_mapping(uid)).cleanup, Cleanup.CONFIRMED)
+        self.assertEqual((await session.remove_mapping(uid)).state, "Stopped")
 
-        async def facts(_spec, _actual_path=None):
-            entered.set()
-            await facts_ready.wait()
-            return ("fixture",)
+    async def test_close_keeps_unconfirmed_owner_visible(self):
+        session = self.make_session()
+        owner = FakeOwner(Cleanup.PENDING)
+        with (
+            patch("network_bridge.session.artifact_path", return_value=Path("/router")),
+            patch("network_bridge.session.start_direct", AsyncMock(return_value=owner)),
+        ):
+            await session.start_dds(source_isolated=True, budget_confirmed=True)
+        result = await session.close()
+        self.assertEqual(result.cleanup, Cleanup.PENDING)
+        self.assertTrue(session.snapshot().units)
+        self.assertTrue(session.snapshot().pending)
 
-        async def caller():
-            result = await session.prepare(LocalShellRequest(Path("/bin/sh")))
-            await caller_release.wait()
-            return result
+    async def test_transparent_is_explicitly_unavailable(self):
+        session = self.make_session()
+        with self.assertRaises(OperationError) as caught:
+            await session.start_transparent()
+        self.assertEqual(caught.exception.code, ErrorCode.POLICY_UNVERIFIED)
 
-        with patch.object(session, "_facts", facts):
-            owner = asyncio.create_task(caller())
-            try:
-                await asyncio.wait_for(entered.wait(), 2)
-                disconnect = asyncio.create_task(session.disconnect())
-                await asyncio.sleep(0)
-                facts_ready.set()
-                self.assertEqual(
-                    (await asyncio.wait_for(disconnect, 2)).cleanup, Cleanup.CONFIRMED
-                )
-                self.assertFalse(owner.done())
-            finally:
-                caller_release.set()
-                self.assertEqual((await owner).error_code, ErrorCode.CANCELED)
+
+if __name__ == "__main__":
+    unittest.main()

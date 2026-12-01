@@ -35,7 +35,7 @@ from network_bridge.network import (
     route_to,
 )
 from network_bridge.process import Child, run, spawn, terminate
-from network_bridge.recovery import RiskJournal, private_directory
+from network_bridge.runtime import private_directory
 from network_bridge.ssh import SshPath, build_argv, run_checked
 
 logger = logging.getLogger(__name__)
@@ -236,8 +236,6 @@ class BridgedAccess:
     path: SshPath
     work: str
     heartbeat: asyncio.Task
-    journal: RiskJournal | None = None
-    unit_id: str = ""
     cleaned: bool = False
 
     @property
@@ -295,8 +293,6 @@ class BridgedAccess:
                 cleanup=Cleanup.PENDING,
                 retained_artifacts=(self.work,),
             )
-        if self.journal is not None:
-            self.journal.finish(self.unit_id, "remote_router")
         self.cleaned = True
         return OpResult("Stopped")
 
@@ -329,8 +325,6 @@ async def start_bridged(
     source_isolated: bool,
     budget_confirmed: bool,
     stable_volatile: bool = False,
-    journal: RiskJournal | None = None,
-    unit_id: str = "",
 ) -> BridgedAccess:
     """Deploy a temporary Router over an already authenticated Bridge path."""
     if path.control is None or not source_isolated or not budget_confirmed:
@@ -351,35 +345,7 @@ async def start_bridged(
         .decode()
         .strip()
     )
-    deployment = {
-        "work": work,
-        "boot_id": boot_before,
-        "config_sha256": hashlib.sha256(config.encode()).hexdigest(),
-    }
-    if journal is not None:
-        if path.host_key is None:
-            raise OperationError(
-                ErrorCode.HOST_KEY_UNTRUSTED, "Missing verified Bridge host key"
-            )
-        journal.begin(
-            unit_id,
-            "remote_router",
-            deployment,
-            path.host_key,
-        )
-    try:
-        await _deploy(path, bridge_artifact, config, runtime, work)
-    except OperationError as exc:
-        if journal is not None and exc.code is not ErrorCode.CLEANUP_PENDING:
-            journal.finish(unit_id, "remote_router")
-        raise
-    if journal is not None:
-        try:
-            journal.owned(unit_id, "remote_router", deployment)
-        except (OSError, OperationError) as exc:
-            raise OperationError(
-                ErrorCode.CLEANUP_PENDING, "Remote staging retained: " + work
-            ) from exc
+    await _deploy(path, bridge_artifact, config, runtime, work)
     directory = Directory(
         work,
         frozenset(
@@ -398,9 +364,7 @@ async def start_bridged(
             ErrorCode.CLEANUP_PENDING, "Remote staging retained: " + work
         ) from None
     heartbeat = asyncio.create_task(_heartbeat(child))
-    access = BridgedAccess(
-        child, None, directory, path, work, heartbeat, journal, unit_id
-    )
+    access = BridgedAccess(child, None, directory, path, work, heartbeat)
     loop = asyncio.get_running_loop()
     try:
         end = loop.time() + 15
@@ -430,20 +394,6 @@ async def start_bridged(
                     path, "/usr/bin/ss", "-H", "-u", "-a", "-n", "-p"
                 )
                 if bindings_match(sockets, pids, config):
-                    if journal is not None:
-                        journal.owned(
-                            unit_id,
-                            "remote_router",
-                            {
-                                "work": work,
-                                "pid": group,
-                                "starttime": owner[2].decode(),
-                                "boot_id": owner[3].decode(),
-                                "config_sha256": hashlib.sha256(
-                                    config.encode()
-                                ).hexdigest(),
-                            },
-                        )
                     break
             await asyncio.sleep(0.1)
         else:
@@ -452,12 +402,7 @@ async def start_bridged(
             )
         if configurations.local is not None:
             access.local = await start_local_config(
-                configurations.local,
-                local_artifact,
-                runtime,
-                False,
-                journal=journal,
-                unit_id=unit_id,
+                configurations.local, local_artifact, runtime, False
             )
         return access
     except BaseException as exc:

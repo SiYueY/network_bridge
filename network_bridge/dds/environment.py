@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from network_bridge.model import ErrorCode, OperationError
-from network_bridge.recovery import atomic_private_write, private_directory
+from network_bridge.runtime import atomic_private_write, private_directory
 
 _XML = """<?xml version="1.0" encoding="UTF-8"?>
 <profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">

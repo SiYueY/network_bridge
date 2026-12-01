@@ -1,4 +1,6 @@
-"""Immutable persisted intent and operation results."""
+"""Immutable configuration and operation results."""
+
+from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
@@ -29,10 +31,6 @@ class ErrorCode(str, Enum):
     SSH_LOST = "SSH_LOST"
     ECHO_INCOMPLETE = "ECHO_INCOMPLETE"
     PATH_UNSAFE = "PATH_UNSAFE"
-    SPACE_UNVERIFIED = "SPACE_UNVERIFIED"
-    VERIFY_FAILED = "VERIFY_FAILED"
-    COMMIT_UNSUPPORTED = "COMMIT_UNSUPPORTED"
-    COMMIT_UNKNOWN = "COMMIT_UNKNOWN"
     CANCELED = "CANCELED"
     CLEANUP_PENDING = "CLEANUP_PENDING"
     CLEANUP_CONFLICT = "CLEANUP_CONFLICT"
@@ -65,7 +63,7 @@ class StartupCleanupError(OperationError):
     """A failed native startup still has a concrete owner for withdrawal."""
 
     def __init__(
-        self, owner: "DirectAccess | BridgedAccess | Forward | InternetAccess"
+        self, owner: DirectAccess | BridgedAccess | Forward | InternetAccess
     ) -> None:
         super().__init__(
             ErrorCode.CLEANUP_PENDING, "Native startup withdrawal unconfirmed"
@@ -75,49 +73,32 @@ class StartupCleanupError(OperationError):
 
 OperationState = Literal[
     "Ready",
-    "Selected",
     "Stopped",
     "Failed",
     "Canceled",
     "Exited",
-    "Committed",
     "Unknown",
 ]
-UnitState = Literal[
-    "Starting",
-    "Ready",
-    "Stopping",
-    "Stopped",
-    "Failed",
-    "Unknown",
-    "Running",
-    "Finishing",
-]
+UnitState = Literal["Starting", "Ready", "Stopping", "Failed", "Unknown"]
 SessionState = Literal["Idle", "Active", "Stopping"]
-CommitState = Literal["not_committed", "committed", "unknown"]
-VerificationState = Literal["not_verified", "verified", "mismatch"]
 
 
 @dataclass(frozen=True)
 class OpResult:
-    """Operation outcome; business success and cleanup evidence are independent."""
+    """Operation outcome; cleanup evidence remains independent."""
 
     state: OperationState
-    request_id: str = ""
-    session_id: str = ""
     unit_id: str | None = None
     error_code: ErrorCode | None = None
     message: str = ""
     evidence: tuple[str, ...] = ()
     cleanup: Cleanup = Cleanup.CONFIRMED
     retained_artifacts: tuple[str, ...] = ()
-    commit: CommitState | None = None
-    verification: VerificationState | None = None
 
 
 @dataclass(frozen=True)
 class Host:
-    """SSH identity and port, distinct from the selected network address."""
+    """OpenSSH target parameters."""
 
     host: str
     user: str
@@ -127,10 +108,19 @@ class Host:
 
 @dataclass(frozen=True)
 class Remote:
-    """A target network address with optional SSH access identity."""
+    """A business IPv4 address with optional SSH endpoint."""
 
     address: str
     ssh: Host | None = None
+
+
+@dataclass(frozen=True)
+class NetworkConfig:
+    """Direct or Bridged topology and named Remote targets."""
+
+    topology: str
+    remotes: tuple[tuple[str, Remote], ...]
+    bridge: Host | None = None
 
 
 @dataclass(frozen=True)
@@ -218,29 +208,19 @@ class InternetIntent:
 
 @dataclass(frozen=True)
 class FileIntent:
-    """Persisted transfer rate and target defaults."""
+    """Persisted SFTP defaults only."""
 
-    rate_kbit: int
+    rate_kbit: int | None = None
     target: str | None = None
 
 
 @dataclass(frozen=True)
-class Profile:
-    """Named topology data; live resources do not belong here."""
+class Config:
+    """The single versioned Network Bridge configuration."""
 
-    topology: str
-    remotes: tuple[tuple[str, Remote], ...]
-    bridge: Host | None = None
+    schema_version: int
+    network: NetworkConfig
     dds: DdsIntent | None = None
     tcp: TcpIntent | None = None
     internet: InternetIntent | None = None
     files: FileIntent | None = None
-
-
-@dataclass(frozen=True)
-class Config:
-    """Versioned immutable configuration; mapping order is retained."""
-
-    schema_version: int
-    profiles: tuple[tuple[str, Profile], ...]
-    last_profile: str | None = None

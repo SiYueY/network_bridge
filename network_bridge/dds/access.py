@@ -25,7 +25,7 @@ from network_bridge.model import (
 )
 from network_bridge.network import addresses
 from network_bridge.process import Child, run, spawn, terminate
-from network_bridge.recovery import RiskJournal, atomic_private_write, private_directory
+from network_bridge.runtime import atomic_private_write, private_directory
 
 _ARTIFACTS = {
     "x86_64": (
@@ -157,8 +157,6 @@ class DirectAccess:
     work: Path
     preview: bool
     cleaned: bool = False
-    journal: RiskJournal | None = None
-    unit_id: str = ""
 
     def is_alive(self) -> bool:
         return not self.cleaned and self.child.is_alive()
@@ -203,8 +201,6 @@ class DirectAccess:
         try:
             if self.work.exists() or self.work.is_symlink():
                 _clean_work(self.work)
-            if self.journal is not None:
-                self.journal.finish(self.unit_id, "process")
             self.cleaned = True
         except (OSError, OperationError):
             return OpResult(
@@ -225,8 +221,6 @@ async def start_direct(
     source_isolated: bool,
     budget_confirmed: bool,
     stable_volatile: bool = False,
-    journal: RiskJournal | None = None,
-    unit_id: str = "",
 ) -> DirectAccess:
     """Start the direct Router only after explicit external scope confirmation."""
     if not source_isolated or not budget_confirmed:
@@ -240,9 +234,7 @@ async def start_direct(
     configuration = configs.local
     if configuration is None:
         raise OperationError(ErrorCode.INVALID_SCOPE, "Missing direct config")
-    return await start_local_config(
-        configuration, artifact, runtime, preview, journal=journal, unit_id=unit_id
-    )
+    return await start_local_config(configuration, artifact, runtime, preview)
 
 
 async def start_local_config(
@@ -250,9 +242,6 @@ async def start_local_config(
     artifact: Path,
     runtime: Path,
     preview: bool,
-    *,
-    journal: RiskJournal | None = None,
-    unit_id: str = "",
 ) -> DirectAccess:
     """Start a generated local Router and verify its actual configured bindings."""
     participants = json.loads(configuration)["participants"]
@@ -260,7 +249,7 @@ async def start_local_config(
     required = {ip for p in participants for ip in p.get("whitelist-interfaces", [])}
     if not required <= ips:
         raise OperationError(ErrorCode.PATH_UNKNOWN, "Required interface is not active")
-    digest = await asyncio.to_thread(verify_artifact, artifact, platform.machine())
+    await asyncio.to_thread(verify_artifact, artifact, platform.machine())
     private_directory(runtime)
     work = Path(tempfile.mkdtemp(prefix="dds-", dir=runtime))
     try:
@@ -282,24 +271,13 @@ async def start_local_config(
     env = {**os.environ, "APPIMAGE_EXTRACT_AND_RUN": "1", "TMPDIR": str(work / "tmp")}
     child = None
     loop = asyncio.get_running_loop()
-    recorded = False
     try:
-        if journal is not None:
-            journal.begin(
-                unit_id,
-                "process",
-                {"work": str(work), "artifact_sha256": digest},
-                "Local",
-            )
-            recorded = True
         child = await spawn(
             (str(artifact), "-c", str(work / "router.yaml")),
             env,
             stdout_consumer=directory.feed,
         )
-        handle = DirectAccess(
-            child, directory, work, preview, journal=journal, unit_id=unit_id
-        )
+        handle = DirectAccess(child, directory, work, preview)
         deadline = loop.time() + 15
         while loop.time() < deadline and child.process.returncode is None:
             if b"DDS Router running." in child.stdout:
@@ -315,55 +293,6 @@ async def start_local_config(
                         facts.stdout, _group_pids(child.process.pid), configuration
                     )
                 ):
-                    if journal is not None:
-                        group = child.process.pid
-                        leader = (
-                            Path(f"/proc/{group}/stat")
-                            .read_text()
-                            .rsplit(")", 1)[1]
-                            .split()
-                        )
-                        native = []
-                        for pid in _group_pids(group):
-                            try:
-                                exe = Path(os.readlink(f"/proc/{pid}/exe"))
-                                if exe.name == "ddsrouter" and exe.is_relative_to(
-                                    work / "tmp"
-                                ):
-                                    start = (
-                                        Path(f"/proc/{pid}/stat")
-                                        .read_text()
-                                        .rsplit(")", 1)[1]
-                                        .split()[19]
-                                    )
-                                    native.append(
-                                        {
-                                            "pid": pid,
-                                            "starttime": start,
-                                            "executable": str(exe),
-                                        }
-                                    )
-                            except OSError:
-                                continue
-                        if len(native) != 1:
-                            raise OperationError(
-                                ErrorCode.PATH_UNKNOWN,
-                                "Router native identity unavailable",
-                            )
-                        journal.owned(
-                            unit_id,
-                            "process",
-                            {
-                                "work": str(work),
-                                "uid": os.getuid(),
-                                "pid": group,
-                                "starttime": leader[19],
-                                "boot_id": journal.boot_id,
-                                "executable": str(artifact),
-                                "artifact_sha256": digest,
-                                "native": native[0],
-                            },
-                        )
                     return handle
             await asyncio.sleep(0.1)
         raise OperationError(
@@ -379,6 +308,4 @@ async def start_local_config(
                 raise StartupCleanupError(handle) from None
         else:
             _clean_work(work)
-            if recorded:
-                journal.finish(unit_id, "process")
         raise

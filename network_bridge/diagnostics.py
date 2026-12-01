@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TextIO
 
 from network_bridge.model import ErrorCode, OperationError
-from network_bridge.recovery import private_directory
+from network_bridge.runtime import private_directory
 
 LOG_BYTES = 2 * 1024 * 1024
 LOG_BACKUPS = 2

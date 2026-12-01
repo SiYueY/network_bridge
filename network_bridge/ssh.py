@@ -20,12 +20,12 @@ from network_bridge.model import (
     Cleanup,
     ErrorCode,
     Host,
+    NetworkConfig,
     OperationError,
     OpResult,
-    Profile,
 )
 from network_bridge.process import Child, CommandResult, run, spawn, terminate
-from network_bridge.recovery import atomic_private_write, private_directory
+from network_bridge.runtime import atomic_private_write, private_directory
 from network_bridge.terminal import Terminal
 
 logger = logging.getLogger(__name__)
@@ -72,11 +72,15 @@ def _render_config(
     path: Path,
     alias: str,
     host: Host,
-    address: str,
     known_hosts: Path,
     jump: SshPath | None = None,
 ) -> bytes:
-    """Render only the fixed, explicit OpenSSH configuration grammar."""
+    """Render a minimal explicit OpenSSH configuration.
+
+    OpenSSH remains responsible for hostname resolution and Host Key identity.
+    Network Bridge does not maintain a parallel DNS-to-IP identity cache.
+    """
+
     _validate_alias(alias)
     if (
         not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", host.host)
@@ -87,13 +91,11 @@ def _render_config(
         raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid SSH endpoint")
     _safe_path(path)
     _safe_path(known_hosts)
-    trust_name = host.host if host.port == 22 else f"[{host.host}]:{host.port}"
     lines = [
         f"Host {alias}",
-        f"  HostName {IPv4Address(address)}",
+        f"  HostName {host.host}",
         f"  User {host.user}",
         f"  Port {host.port}",
-        f"  HostKeyAlias {_quote(trust_name)}",
         f"  UserKnownHostsFile {_quote(str(known_hosts))}",
         "  StrictHostKeyChecking yes",
         "  UpdateHostKeys no",
@@ -138,22 +140,23 @@ def write_config(
     path: Path,
     alias: str,
     host: Host,
-    address: str,
     known_hosts: Path,
     jump: SshPath | None = None,
 ) -> SshPath:
-    """Pin the actual destination and its original trust identity."""
-    atomic_private_write(
-        path, _render_config(path, alias, host, address, known_hosts, jump)
+    """Create one private config while preserving OpenSSH's native identity model."""
+
+    atomic_private_write(path, _render_config(path, alias, host, known_hosts, jump))
+    entry = (
+        jump.entry_address or (jump.host.host if jump.host else None)
+        if jump
+        else host.host
     )
     return SshPath(
         path,
         alias,
         host=host,
-        address=str(IPv4Address(address)),
-        entry_address=(jump.entry_address or jump.address)
-        if jump
-        else str(IPv4Address(address)),
+        address=host.host,
+        entry_address=entry,
         known_hosts=known_hosts,
         jump=jump,
     )
@@ -166,7 +169,7 @@ def verify_pinned_config(path: SshPath) -> None:
             ErrorCode.IDENTITY_MISMATCH, "SSH path metadata incomplete"
         )
     expected = _render_config(
-        path.config, path.alias, path.host, path.address, path.known_hosts, path.jump
+        path.config, path.alias, path.host, path.known_hosts, path.jump
     )
     try:
         fd = os.open(path.config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -274,26 +277,17 @@ def build_argv(
 
 
 def external_shell_command(path: SshPath, bridge: SshPath | None = None) -> str:
-    """Copyable independent SSH command, never the app's private mux connection.
+    """Build a copyable independent OpenSSH command.
 
-    ProxyJump independently authenticates the numeric Bridge with the user's
-    known_hosts; it does not inherit this application's Bridge trust/session.
+    The command uses the configured hostname directly and lets OpenSSH perform
+    normal resolution and Host Key verification. It never exports the
+    application's private ControlPath.
     """
+
     host = path.host
-    if host is None or path.address is None or path.known_hosts is None:
+    if host is None or path.known_hosts is None:
         raise OperationError(ErrorCode.INVALID_SCOPE, "Missing external SSH target")
-    if (
-        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", host.host)
-        or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", host.user)
-        or type(host.port) is not int
-        or not 1 <= host.port <= 65535
-    ):
-        raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid external SSH endpoint")
-    # Check the existing trusted private config, but never export it.
     build_argv(path, "shell", batch=False)
-    address = str(IPv4Address(path.address))
-    entry = str(IPv4Address(path.entry_address or address))
-    trust_name = host.host if host.port == 22 else f"[{host.host}]:{host.port}"
     argv = [
         SSH,
         "-F",
@@ -316,32 +310,24 @@ def external_shell_command(path: SshPath, bridge: SshPath | None = None) -> str:
         "-o",
         "ControlPath=none",
         "-o",
-        f"HostKeyAlias={trust_name}",
-        "-o",
         f"UserKnownHostsFile={_safe_path(path.known_hosts)}",
     ]
     if host.identity_file is not None:
-        argv += ["-i", _safe_path(Path(host.identity_file)), "-o", "IdentitiesOnly=yes"]
+        argv += [
+            "-i",
+            _safe_path(Path(host.identity_file)),
+            "-o",
+            "IdentitiesOnly=yes",
+        ]
     if bridge is not None:
-        if (
-            bridge.host is None
-            or bridge.address is None
-            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", bridge.host.user)
-            or type(bridge.host.port) is not int
-            or not 1 <= bridge.host.port <= 65535
-            or bridge.entry_address != bridge.address
-        ):
+        if bridge.host is None:
             raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid external Bridge")
         build_argv(bridge, "shell", batch=False)
-        bridge_ip = str(IPv4Address(bridge.address))
-        if entry not in {address, bridge_ip}:
-            raise OperationError(
-                ErrorCode.IDENTITY_MISMATCH, "External Bridge path mismatch"
-            )
-        argv += ["-J", f"{bridge.host.user}@{bridge_ip}:{bridge.host.port}"]
-    elif entry != address:
-        raise OperationError(ErrorCode.INVALID_SCOPE, "External Bridge required")
-    argv += [f"{host.user}@{address}"]
+        argv += [
+            "-J",
+            f"{bridge.host.user}@{bridge.host.host}:{bridge.host.port}",
+        ]
+    argv += [f"{host.user}@{host.host}"]
     return shlex.join(argv)
 
 
@@ -398,7 +384,6 @@ async def acquire_management(
                 work / "remote.conf",
                 remote.alias,
                 remote.host,
-                remote.address,
                 remote.known_hosts,
                 handle.path,
             )
@@ -633,31 +618,33 @@ async def resolve_address(host: Host) -> str:
 
 
 async def target_paths(
-    profile: Profile,
+    network: NetworkConfig,
     target: str,
     runtime: Path,
     known_hosts: Path,
 ) -> tuple[SshPath, SshPath | None]:
-    """Create private pinned paths for one selected target and its optional entry."""
-    remote = dict(profile.remotes).get(target)
+    """Create native OpenSSH paths for one configured target.
+
+    Hostnames remain hostnames. Resolution and Host Key verification stay with
+    OpenSSH; the returned Bridge path is only an explicit one-hop entry.
+    """
+
+    remotes = dict(network.remotes)
+    remote = remotes.get(target)
     if target != "bridge" and (remote is None or remote.ssh is None):
         raise OperationError(ErrorCode.INVALID_SCOPE, "Target has no SSH endpoint")
-    if target == "bridge" and profile.bridge is None:
-        raise OperationError(ErrorCode.INVALID_SCOPE, "Profile has no Bridge")
+    if target == "bridge" and network.bridge is None:
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Network has no Bridge")
     if not known_hosts.exists() and not known_hosts.is_symlink():
         atomic_private_write(known_hosts, b"")
 
-    def create(name: str, host: Host, address: str) -> SshPath:
-        token = hashlib.sha256(repr((name, host, address)).encode()).hexdigest()[:16]
-        return write_config(
-            runtime / f"{token}.conf", "nb-" + token, host, address, known_hosts
-        )
+    def create(name: str, host: Host) -> SshPath:
+        token = hashlib.sha256(repr((name, host)).encode()).hexdigest()[:16]
+        return write_config(runtime / f"{token}.conf", "nb-" + token, host, known_hosts)
 
-    bridge = (
-        create("bridge", profile.bridge, await resolve_address(profile.bridge))
-        if profile.bridge
-        else None
-    )
+    bridge = create("bridge", network.bridge) if network.bridge is not None else None
     if target == "bridge":
         return bridge, None
-    return create(target, remote.ssh, remote.address), bridge
+    if remote is None or remote.ssh is None:
+        raise OperationError(ErrorCode.INVALID_SCOPE, "Target has no SSH endpoint")
+    return create(target, remote.ssh), bridge
