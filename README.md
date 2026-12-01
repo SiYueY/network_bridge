@@ -192,10 +192,11 @@ portable release qualification. PS-05 still owns:
 
 - dependency source/provenance and license closure;
 - portable directory and launcher assembly;
-- the fixed amd64/arm64 DDS Router artifacts; the current fixed source declares
-  Fast DDS 2.14.7 and DDS Router 2.3.0 is EOL, so final DDS distribution is
-  blocked until the newer upstream security-fix delta is explicitly upgraded or
-  accepted as a documented risk;
+- the fixed amd64/arm64 DDS Router artifacts; the fixed source declares Fast
+  DDS 2.14.7, which is the current supported 2.14 LTS patch as of the
+  2026-12-02 security review. DDS Router 2.3.0 itself is EOL, so final DDS
+  distribution requires explicit EOL risk acceptance or an approved supported
+  replacement;
 - Ubuntu 22.04/24.04 platform checks;
 - real ARM64 qualification;
 - representative Ethernet/Wi-Fi/mixed-path checks;

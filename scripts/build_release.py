@@ -260,10 +260,10 @@ exec /usr/bin/python3 -I -B -c 'import sys; from pathlib import Path; root=Path(
                 "Transparent TCP disabled; ordinary-user sudo/NAT qualification pending",
                 "Ubuntu 24.04, real ARM64, Wi-Fi/mixed-path, and field qualification pending",
                 "DDS Router original CI provenance pending",
-                "DDS Router 2.3.0 is EOL and the fixed source declares Fast DDS "
-                "2.14.7; newer upstream Fast DDS 2.14.x security fixes exist, so "
-                "final DDS release is blocked pending an explicit upgrade or risk "
-                "acceptance decision",
+                "DDS Router 2.3.0 is EOL; the fixed source declares Fast DDS "
+                "2.14.7, which is the current supported 2.14 LTS patch as of the "
+                "security review. Final DDS distribution requires explicit DDS "
+                "Router EOL risk acceptance or an approved supported replacement",
             ],
         }
         (release / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
