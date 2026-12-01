@@ -226,6 +226,7 @@ def build(args: argparse.Namespace) -> None:
                     "version": "2.3.0",
                     "build_os": "Ubuntu 22.04",
                     "source_commit": DDS_ROUTER_SOURCE_COMMIT,
+                    "declared_fastdds_version": FAST_DDS_VERSION,
                     "sha256": sha,
                     "provenance": "Historical candidate digest matched; original CI provenance pending",
                 }
