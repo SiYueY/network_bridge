@@ -14,6 +14,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 DDS_ROUTER_SOURCE_COMMIT = "ba5f358801d8114be035cfbf8a140e00725154cc"
+FAST_DDS_VERSION = "2.14.7"
+SECURITY_REVIEW_DATE = "2026-12-02"
 
 
 def digest(path: Path) -> str:
@@ -250,12 +252,17 @@ exec /usr/bin/python3 -I -B -c 'import sys; from pathlib import Path; root=Path(
             "uv_lock_sha256": digest(ROOT / "uv.lock"),
             "dependency_registry": "https://pypi.org/simple",
             "dependencies": packages,
+            "security_review_date": SECURITY_REVIEW_DATE,
             "artifacts": artifacts,
             "files": files,
             "limitations": [
                 "Transparent TCP disabled; ordinary-user sudo/NAT qualification pending",
                 "Ubuntu 24.04, real ARM64, Wi-Fi/mixed-path, and field qualification pending",
                 "DDS Router original CI provenance pending",
+                "DDS Router 2.3.0 is EOL and the fixed source declares Fast DDS "
+                "2.14.7; newer upstream Fast DDS 2.14.x security fixes exist, so "
+                "final DDS release is blocked pending an explicit upgrade or risk "
+                "acceptance decision",
             ],
         }
         (release / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
