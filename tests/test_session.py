@@ -12,12 +12,14 @@ from network_bridge.model import (
     DdsIntent,
     ErrorCode,
     Host,
+    InternetIntent,
     Mapping,
     NetworkConfig,
     OperationError,
     OpResult,
     Remote,
     StartupCleanupError,
+    TcpIntent,
 )
 from network_bridge.session import Session
 from network_bridge.ssh import ManagementCleanupError
@@ -268,6 +270,59 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a.cleanup, Cleanup.CONFIRMED)
         self.assertEqual(b.cleanup, Cleanup.CONFIRMED)
         self.assertEqual(calls, 1)
+
+    async def test_mapping_and_internet_propagate_first_use_trust(self):
+        session = self.make_session(
+            Config(
+                1,
+                NetworkConfig(
+                    "direct",
+                    (("robot", Remote("192.0.2.2", Host("robot.test", "dev"))),),
+                ),
+                tcp=TcpIntent(
+                    mappings=(Mapping("local", "robot", "127.0.0.1", 8000, 18000),)
+                ),
+                internet=InternetIntent("robot", "direct", 18080),
+            )
+        )
+        path = object()
+        mapping_owner = FakeOwner()
+        internet_owner = FakeOwner()
+        with (
+            patch.object(
+                session, "_target", AsyncMock(return_value=(path, None))
+            ) as target,
+            patch(
+                "network_bridge.session.start_forward",
+                AsyncMock(return_value=mapping_owner),
+            ) as forward,
+        ):
+            mapping_id = await session.add_mapping(
+                session.config.tcp.mappings[0],
+                interactive_auth=True,
+                trust=True,
+            )
+        target.assert_awaited_once_with("robot", interactive=True, trust=True)
+        self.assertTrue(forward.await_args.kwargs["trust"])
+        await session.remove_mapping(mapping_id)
+
+        with (
+            patch.object(
+                session, "_target", AsyncMock(return_value=(path, None))
+            ) as target,
+            patch(
+                "network_bridge.session.start_internet",
+                AsyncMock(return_value=internet_owner),
+            ) as internet,
+        ):
+            await session.start_internet(
+                reverse_policy_confirmed=True,
+                scope_confirmed=True,
+                interactive_auth=True,
+                trust=True,
+            )
+        target.assert_awaited_once_with("robot", interactive=True, trust=True)
+        self.assertTrue(internet.await_args.kwargs["trust"])
 
     async def test_mapping_owner_and_idempotent_stop(self):
         session = self.make_session()

@@ -172,10 +172,14 @@ async def _forward_control(
 
 
 async def _open_forward(
-    path: SshPath, spec: ForwardSpec, terminal: Terminal | None
+    path: SshPath,
+    spec: ForwardSpec,
+    terminal: Terminal | None,
+    *,
+    trust: bool = False,
 ) -> Forward:
     """Authenticate one dedicated transport, then request its native forwarding."""
-    management = await acquire_management(path, terminal)
+    management = await acquire_management(path, terminal, trust=trust)
     handle = Forward(management, spec)
     try:
         if await _listening(handle.master, spec):
@@ -231,7 +235,11 @@ def validate_forward(spec: ForwardSpec) -> str:
 
 
 async def start_forward(
-    path: SshPath, spec: ForwardSpec, terminal: Terminal | None = None
+    path: SshPath,
+    spec: ForwardSpec,
+    terminal: Terminal | None = None,
+    *,
+    trust: bool = False,
 ) -> Forward:
     """Open a dedicated transport for an explicitly authorized forward."""
     validate_forward(spec)
@@ -239,4 +247,4 @@ async def start_forward(
         raise OperationError(
             ErrorCode.INVALID_SCOPE, "Forward requires independent transport"
         )
-    return await _open_forward(path, spec, terminal)
+    return await _open_forward(path, spec, terminal, trust=trust)

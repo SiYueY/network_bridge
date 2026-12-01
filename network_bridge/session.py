@@ -535,6 +535,7 @@ class Session:
                         reverse_policy_confirmed,
                     ),
                     self._terminal if interactive_auth else None,
+                    trust=trust,
                 )
                 return _Owned("mapping", handle, target=mapping.ssh_target, entry=entry)
             except BaseException:
@@ -580,6 +581,7 @@ class Session:
                     path,
                     spec,
                     self._terminal if interactive_auth else None,
+                    trust=trust,
                 )
                 return _Owned("internet", handle, target=intent.target, entry=entry)
             except BaseException:

@@ -655,23 +655,51 @@ class BridgeApp(App):
                     self.config_stamp = stamp
                     self.notify(f"Configuration loaded: {path}")
                 elif action == "save":
-                    self.config_stamp = save(
-                        self.config_path,
-                        self.session.config,
-                        baseline=self.config_stamp,
-                    )
+                    try:
+                        stamp = save(
+                            self.config_path,
+                            self.session.config,
+                            baseline=self.config_stamp,
+                        )
+                    except OperationError as exc:
+                        if exc.code is not ErrorCode.PERSISTENCE_UNCERTAIN:
+                            raise
+                        disk, stamp = load(self.config_path)
+                        if disk != self.session.config:
+                            raise
+                        self.notify(
+                            "Configuration content is current, but directory durability "
+                            "was not confirmed.",
+                            severity="warning",
+                            timeout=10,
+                        )
+                    self.config_stamp = stamp
                     self.notify(f"Configuration saved: {self.config_path}")
                 elif action == "save-as":
                     path = Path(rest[1]).expanduser().absolute()
                     target_stamp = None
                     if len(rest) == 3:
                         _, target_stamp = load(path)
-                    self.config_stamp = save(
-                        path,
-                        self.session.config,
-                        baseline=target_stamp,
-                        source=self.config_stamp,
-                    )
+                    try:
+                        stamp = save(
+                            path,
+                            self.session.config,
+                            baseline=target_stamp,
+                            source=self.config_stamp,
+                        )
+                    except OperationError as exc:
+                        if exc.code is not ErrorCode.PERSISTENCE_UNCERTAIN:
+                            raise
+                        disk, stamp = load(path)
+                        if disk != self.session.config:
+                            raise
+                        self.notify(
+                            "Save As content is current, but directory durability was "
+                            "not confirmed.",
+                            severity="warning",
+                            timeout=10,
+                        )
+                    self.config_stamp = stamp
                     self.config_path = path
                     self.notify(f"Configuration saved as: {path}")
             elif command == "/dds":

@@ -146,7 +146,11 @@ def validate_internet(spec: InternetSpec) -> str:
 
 
 async def start_internet(
-    path: SshPath, spec: InternetSpec, terminal: Terminal | None = None
+    path: SshPath,
+    spec: InternetSpec,
+    terminal: Terminal | None = None,
+    *,
+    trust: bool = False,
 ) -> InternetAccess:
     """Start one explicitly authorized HTTP endpoint; never manage external proxies."""
     address = validate_internet(spec)
@@ -206,6 +210,7 @@ async def start_internet(
             path,
             ForwardSpec("reverse", spec.reverse_port, address, spec.local_port, True),
             terminal,
+            trust=trust,
         )
         return InternetAccess(reverse, proxy)
     except BaseException as exc:
