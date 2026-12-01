@@ -254,7 +254,7 @@ def build_argv(
     verify_pinned_config(path)
     if mode not in {"command", "shell", "sftp", "forward", "master"}:
         raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid SSH mode")
-    if trust and (batch or mode not in {"shell", "sftp"} or path.control is not None):
+    if trust and (batch or mode not in {"shell", "sftp", "master"}):
         raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid trust interaction")
     argv = [SFTP if mode == "sftp" else SSH, "-F", _safe_path(path.config)]
     argv += ["-o", "BatchMode=yes" if batch else "BatchMode=no"]
@@ -360,6 +360,7 @@ async def acquire_management(
     terminal: Terminal | None = None,
     *,
     remote: SshPath | None = None,
+    trust: bool = False,
 ) -> ManagementHandle:
     """Own a new private workspace unless an explicit caller-owned socket was supplied."""
     work = None
@@ -377,7 +378,7 @@ async def acquire_management(
             terminal.authentication() if terminal is not None else nullcontext(None)
         )
         with context as foreground:
-            handle = await _acquire_management(path, foreground)
+            handle = await _acquire_management(path, foreground, trust)
             handle.work = work
         if remote is not None:
             handle.remote_path = write_config(
@@ -408,7 +409,7 @@ async def acquire_management(
 
 
 async def _acquire_management(
-    path: SshPath, foreground: Callable[[int], None] | None
+    path: SshPath, foreground: Callable[[int], None] | None, trust: bool = False
 ) -> ManagementHandle:
     if path.control is None:
         raise OperationError(ErrorCode.INVALID_SCOPE, "Missing ControlPath")
@@ -420,7 +421,7 @@ async def _acquire_management(
     ):
         raise OperationError(ErrorCode.NETWORK_CONFLICT, "Unavailable ControlPath")
     child = await spawn(
-        build_argv(path, "master", batch=foreground is None)
+        build_argv(path, "master", batch=foreground is None, trust=trust)
         + ("-v", "-M", "-N", "-T", "-S", str(path.control), path.alias),
         parent_death=True,
         foreground=foreground,

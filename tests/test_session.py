@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from network_bridge.dds.access import DirectAccess
 from network_bridge.model import (
     Cleanup,
     Config,
@@ -298,6 +299,69 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.cleanup, Cleanup.PENDING)
         self.assertTrue(session.snapshot().units)
         self.assertTrue(session.snapshot().pending)
+
+    async def test_shell_first_use_trust_is_explicit(self):
+        session = self.make_session()
+        path = object()
+        with (
+            patch.object(
+                session, "_target", AsyncMock(return_value=(path, None))
+            ) as target,
+            patch(
+                "network_bridge.session.open_remote", AsyncMock(return_value=0)
+            ) as remote,
+        ):
+            self.assertEqual(await session.open_shell("robot", trust=True), 0)
+        target.assert_awaited_once_with("robot", interactive=True, trust=True)
+        remote.assert_awaited_once()
+        self.assertTrue(remote.await_args.kwargs["trust"])
+
+    async def test_dds_access_environment_and_preview_boundary(self):
+        session = self.make_session()
+        root = Path(self.temp.name) / "dds"
+        root.mkdir(mode=0o700)
+        directory = SimpleNamespace(
+            source_topics=lambda: (("rt/state", "Type"),), incomplete=False
+        )
+        child = SimpleNamespace(is_alive=lambda: True)
+
+        access = DirectAccess(child, directory, root, False)
+        with (
+            patch("network_bridge.session.artifact_path", return_value=Path("/router")),
+            patch(
+                "network_bridge.session.start_direct", AsyncMock(return_value=access)
+            ),
+        ):
+            await session.start_dds(source_isolated=True, budget_confirmed=True)
+
+        unit = session.snapshot().units[0]
+        self.assertEqual(unit.mode, "Access")
+        self.assertEqual(unit.topics, (("rt/state", "Type"),))
+        env = session.dds_environment("humble")
+        self.assertEqual(env, root / "env.sh")
+        self.assertIn("ROS_DOMAIN_ID=42", env.read_text())
+
+        preview_session = Session(
+            session.config,
+            Path(self.temp.name) / "preview-run",
+            Path(self.temp.name) / "tools",
+            Path(self.temp.name) / "preview-known-hosts",
+        )
+        preview_root = Path(self.temp.name) / "preview"
+        preview_root.mkdir(mode=0o700)
+        preview = DirectAccess(child, directory, preview_root, True)
+        with (
+            patch("network_bridge.session.artifact_path", return_value=Path("/router")),
+            patch(
+                "network_bridge.session.start_direct", AsyncMock(return_value=preview)
+            ),
+        ):
+            await preview_session.start_dds(
+                preview=True, source_isolated=True, budget_confirmed=True
+            )
+        self.assertEqual(preview_session.snapshot().units[0].mode, "Preview")
+        with self.assertRaises(OperationError):
+            preview_session.dds_environment("humble")
 
     async def test_transparent_is_explicitly_unavailable(self):
         session = self.make_session()

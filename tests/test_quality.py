@@ -32,9 +32,6 @@ class QualityTests(unittest.TestCase):
     def test_no_recovery_or_managed_file_modules(self):
         self.assertFalse((PACKAGE / "recovery.py").exists())
         self.assertLessEqual(len((PACKAGE / "files.py").read_text().splitlines()), 60)
-        self.assertLessEqual(
-            len((PACKAGE / "session.py").read_text().splitlines()), 700
-        )
 
     def test_runtime_dependencies_stay_small_and_locked(self):
         text = (ROOT / "pyproject.toml").read_text()

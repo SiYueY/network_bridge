@@ -13,6 +13,7 @@ from uuid import uuid4
 from network_bridge.config import validate
 from network_bridge.dds.access import DirectAccess, artifact_path, start_direct
 from network_bridge.dds.bridge import BridgedAccess, start_bridged
+from network_bridge.dds.environment import child_environment, write_environment
 from network_bridge.files import open_native
 from network_bridge.internet import InternetAccess, InternetSpec, start_internet
 from network_bridge.model import (
@@ -26,7 +27,7 @@ from network_bridge.model import (
     StartupCleanupError,
 )
 from network_bridge.runtime import private_directory
-from network_bridge.shell import open_remote
+from network_bridge.shell import open_local, open_remote
 from network_bridge.ssh import (
     ManagementCleanupError,
     ManagementHandle,
@@ -52,6 +53,7 @@ class UnitSnapshot:
     endpoint: str | None = None
     topics: tuple[tuple[str, str], ...] = ()
     discovery_incomplete: bool | None = None
+    mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +130,7 @@ class Session:
             endpoint = None
             topics: tuple[tuple[str, str], ...] = ()
             incomplete: bool | None = None
+            mode: str | None = None
             if isinstance(owned.handle, InternetAccess):
                 endpoint = owned.handle.uri
             elif isinstance(owned.handle, Forward):
@@ -135,6 +138,10 @@ class Session:
             elif isinstance(owned.handle, (DirectAccess, BridgedAccess)):
                 topics = owned.handle.directory.source_topics()
                 incomplete = owned.handle.directory.incomplete
+                if isinstance(owned.handle, DirectAccess):
+                    mode = "Preview" if owned.handle.preview else "Access"
+                else:
+                    mode = "Preview" if owned.handle.local is None else "Access"
             units.append(
                 UnitSnapshot(
                     unit_id,
@@ -145,6 +152,7 @@ class Session:
                     endpoint,
                     topics,
                     incomplete,
+                    mode,
                 )
             )
         if self._closing:
@@ -161,45 +169,52 @@ class Session:
             self._last_failure,
         )
 
+    def _check_config_locked(self, candidate: Config) -> None:
+        if self._closing or self._starts or self._stops:
+            raise OperationError(ErrorCode.BUSY, "Session is changing state")
+        kinds = {owned.kind for owned in self._units.values()}
+        task_kinds = set(self._task_kinds.values())
+        if "dds" in kinds and (
+            candidate.network != self._config.network
+            or candidate.dds != self._config.dds
+        ):
+            raise OperationError(ErrorCode.BUSY, "Stop DDS before changing its scope")
+        if {"mapping", "transparent"} & kinds and (
+            candidate.network != self._config.network
+            or candidate.tcp != self._config.tcp
+        ):
+            raise OperationError(ErrorCode.BUSY, "Stop TCP before changing its scope")
+        if "internet" in kinds and (
+            candidate.network != self._config.network
+            or candidate.internet != self._config.internet
+        ):
+            raise OperationError(
+                ErrorCode.BUSY, "Stop Internet before changing its scope"
+            )
+        if task_kinds and candidate.network != self._config.network:
+            raise OperationError(
+                ErrorCode.BUSY,
+                "Finish native terminal task before changing Network",
+            )
+        if "files" in task_kinds and candidate.files != self._config.files:
+            raise OperationError(
+                ErrorCode.BUSY, "Finish SFTP before changing file defaults"
+            )
+
+    async def check_config(self, config: Config) -> Config:
+        """Validate a candidate and ensure current owners permit the change."""
+
+        candidate = validate(config)
+        async with self._lock:
+            self._check_config_locked(candidate)
+        return candidate
+
     async def apply_config(self, config: Config) -> None:
         """Replace validated intent only when active resources are unaffected."""
 
         candidate = validate(config)
         async with self._lock:
-            if self._closing or self._starts:
-                raise OperationError(ErrorCode.BUSY, "Session is changing state")
-            kinds = {owned.kind for owned in self._units.values()}
-            task_kinds = set(self._task_kinds.values())
-            if "dds" in kinds and (
-                candidate.network != self._config.network
-                or candidate.dds != self._config.dds
-            ):
-                raise OperationError(
-                    ErrorCode.BUSY, "Stop DDS before changing its scope"
-                )
-            if {"mapping", "transparent"} & kinds and (
-                candidate.network != self._config.network
-                or candidate.tcp != self._config.tcp
-            ):
-                raise OperationError(
-                    ErrorCode.BUSY, "Stop TCP before changing its scope"
-                )
-            if "internet" in kinds and (
-                candidate.network != self._config.network
-                or candidate.internet != self._config.internet
-            ):
-                raise OperationError(
-                    ErrorCode.BUSY, "Stop Internet before changing its scope"
-                )
-            if task_kinds and candidate.network != self._config.network:
-                raise OperationError(
-                    ErrorCode.BUSY,
-                    "Finish native terminal task before changing Network",
-                )
-            if "files" in task_kinds and candidate.files != self._config.files:
-                raise OperationError(
-                    ErrorCode.BUSY, "Finish SFTP before changing file defaults"
-                )
+            self._check_config_locked(candidate)
             self._config = candidate
 
     def _retain_entry(
@@ -251,7 +266,7 @@ class Session:
         return result
 
     async def _target(
-        self, target: str, *, interactive: bool
+        self, target: str, *, interactive: bool, trust: bool = False
     ) -> tuple[SshPath, ManagementHandle | None]:
         path, entry = await target_paths(
             self._config.network, target, self._runtime, self._known_hosts
@@ -260,7 +275,10 @@ class Session:
             return path, None
         try:
             management = await acquire_management(
-                entry, self._terminal if interactive else None, remote=path
+                entry,
+                self._terminal if interactive else None,
+                remote=path,
+                trust=trust,
             )
         except ManagementCleanupError as exc:
             self._retain_entry(exc.handle)
@@ -381,6 +399,7 @@ class Session:
         budget_confirmed: bool,
         stable_volatile: bool = False,
         interactive_auth: bool = False,
+        trust: bool = False,
     ) -> str:
         policy = self._config.dds
         if policy is None:
@@ -399,12 +418,16 @@ class Session:
                     stable_volatile=stable_volatile,
                 )
                 return _Owned("dds", handle)
-            path, entry = await self._target("bridge", interactive=interactive_auth)
+            path, entry = await self._target(
+                "bridge", interactive=interactive_auth, trust=trust
+            )
             management = entry
             if management is None:
                 try:
                     management = await acquire_management(
-                        path, self._terminal if interactive_auth else None
+                        path,
+                        self._terminal if interactive_auth else None,
+                        trust=trust,
                     )
                 except ManagementCleanupError as exc:
                     self._retain_entry(exc.handle)
@@ -438,6 +461,45 @@ class Session:
     async def stop_dds(self) -> OpResult:
         return await self._stop("dds")
 
+    def dds_environment(self, runtime_profile: str) -> Path:
+        """Write and return the current Access-only Local DDS environment."""
+
+        policy = self._config.dds
+        owned = self._units.get("dds")
+        if policy is None or owned is None:
+            raise OperationError(ErrorCode.INVALID_SCOPE, "DDS Access is not active")
+        handle = owned.handle
+        local: DirectAccess | None
+        if isinstance(handle, DirectAccess):
+            local = None if handle.preview else handle
+        elif isinstance(handle, BridgedAccess):
+            local = handle.local
+        else:
+            local = None
+        if local is None:
+            raise OperationError(
+                ErrorCode.INVALID_SCOPE, "DDS Preview has no Local tool environment"
+            )
+        write_environment(local.work, policy.loopback_domain, runtime_profile)
+        return local.work / "env.sh"
+
+    async def open_dds_shell(
+        self, runtime_profile: str, shell: Path = Path("/bin/bash")
+    ) -> int:
+        """Open a Local shell using the same private environment as env.sh."""
+
+        env_path = self.dds_environment(runtime_profile)
+        policy = self._config.dds
+        if policy is None:
+            raise OperationError(ErrorCode.INVALID_SCOPE, "DDS is not configured")
+        environment, unset = child_environment(
+            env_path.parent, policy.loopback_domain, runtime_profile
+        )
+        return await self._run_local_terminal(
+            "dds-shell",
+            lambda: open_local(self._terminal, shell, environment, unset=unset),
+        )
+
     async def start_transparent(self) -> str:
         raise OperationError(
             ErrorCode.POLICY_UNVERIFIED,
@@ -453,13 +515,14 @@ class Session:
         *,
         reverse_policy_confirmed: bool = False,
         interactive_auth: bool = False,
+        trust: bool = False,
     ) -> str:
         listen_port = mapping.listen_port or _candidate_port()
         unit_id = "mapping-" + uuid4().hex
 
         async def factory() -> _Owned:
             path, entry = await self._target(
-                mapping.ssh_target, interactive=interactive_auth
+                mapping.ssh_target, interactive=interactive_auth, trust=trust
             )
             try:
                 handle = await start_forward(
@@ -490,6 +553,7 @@ class Session:
         reverse_policy_confirmed: bool,
         scope_confirmed: bool,
         interactive_auth: bool = False,
+        trust: bool = False,
     ) -> str:
         intent = self._config.internet
         if intent is None:
@@ -497,7 +561,7 @@ class Session:
 
         async def factory() -> _Owned:
             path, entry = await self._target(
-                intent.target, interactive=interactive_auth
+                intent.target, interactive=interactive_auth, trust=trust
             )
             reverse_port = intent.listen_port or _candidate_port()
             local_port = (
@@ -528,14 +592,32 @@ class Session:
     async def stop_internet(self) -> OpResult:
         return await self._stop("internet")
 
+    async def _run_local_terminal(
+        self, kind: str, callback: Callable[[], Awaitable[int]]
+    ) -> int:
+        async with self._lock:
+            if self._closing:
+                raise OperationError(ErrorCode.BUSY, "Session is stopping")
+            task = asyncio.create_task(callback())
+            self._tasks.add(task)
+            self._task_kinds[task] = kind
+        try:
+            return await task
+        finally:
+            async with self._lock:
+                self._tasks.discard(task)
+                self._task_kinds.pop(task, None)
+
     async def _run_terminal(
         self,
         kind: str,
         target: str,
         callback: Callable[[SshPath], Awaitable[int]],
+        *,
+        trust: bool = False,
     ) -> int:
         async def run() -> int:
-            path, entry = await self._target(target, interactive=True)
+            path, entry = await self._target(target, interactive=True, trust=trust)
             try:
                 return await callback(path)
             finally:
@@ -555,7 +637,9 @@ class Session:
                 self._tasks.discard(task)
                 self._task_kinds.pop(task, None)
 
-    async def open_shell(self, target: str, *, proxy: bool = False) -> int:
+    async def open_shell(
+        self, target: str, *, proxy: bool = False, trust: bool = False
+    ) -> int:
         proxy_port = None
         if proxy:
             owned = self._units.get("internet")
@@ -573,16 +657,20 @@ class Session:
         return await self._run_terminal(
             "shell",
             target,
-            lambda path: open_remote(self._terminal, path, proxy_port),
+            lambda path: open_remote(self._terminal, path, proxy_port, trust=trust),
+            trust=trust,
         )
 
-    async def open_files(self, target: str, rate_kbit: int | None = None) -> int:
+    async def open_files(
+        self, target: str, rate_kbit: int | None = None, *, trust: bool = False
+    ) -> int:
         if rate_kbit is None and self._config.files is not None:
             rate_kbit = self._config.files.rate_kbit
         return await self._run_terminal(
             "files",
             target,
-            lambda path: open_native(self._terminal, path, rate_kbit),
+            lambda path: open_native(self._terminal, path, rate_kbit, trust=trust),
+            trust=trust,
         )
 
     async def _finish_stop(self, unit_id: str, owned: _Owned) -> OpResult:

@@ -48,6 +48,11 @@ class RuntimeSshTests(unittest.IsolatedAsyncioTestCase):
             child = replace(path, control=root / "ctl")
             self.assertIn("ProxyCommand=/bin/false", build_argv(child))
             self.assertNotIn("ClearAllForwardings=yes", build_argv(path, "forward"))
+            trust_master = build_argv(child, "master", batch=False, trust=True)
+            self.assertIn("StrictHostKeyChecking=ask", trust_master)
+            self.assertIn("BatchMode=no", trust_master)
+            with self.assertRaises(OperationError):
+                build_argv(child, "master", batch=True, trust=True)
 
     async def test_target_paths_do_not_pre_resolve_hostname(self):
         with tempfile.TemporaryDirectory() as temp:

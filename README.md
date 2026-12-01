@@ -2,32 +2,31 @@
 
 Lightweight, portable terminal application for robot network access.
 
-**PS-03 implementation checkpoint — not a qualified release.** The current
-source tree has completed the core simplification for YAML configuration,
-native Shell/SFTP, the direct Session ownership model, SSH/TTY handling, and
-remote DDS Router EOF/lease cleanup. Full DDS, Port Mapping, Internet, and
-configuration-dialog integration belongs to PS-04.
+The current source tree implements the PS-04 integration baseline for DDS,
+native SSH port mapping, Internet access, Shell, Files, and the production
+Textual configuration/operation flow. It is still a development build rather
+than a qualified portable release.
 
-Transparent TCP (sshuttle) remains deliberately unavailable. Ordinary-user
-sudo/NAT, DNAT/REDIRECT behavior, and firewall-rule recovery have not been
-qualified and must not be treated as verified. This limitation does not block
-native Shell/SFTP or the independent PS-04 work that does not require
-transparent NAT.
+Transparent TCP through sshuttle remains deliberately unavailable. The
+ordinary-user sudo/NAT, DNAT/REDIRECT, parent-loss, and firewall-rule recovery
+gate has not been qualified, so the application refuses to enable that path.
+Independent OpenSSH port mapping and all non-NAT capabilities remain available.
 
-## Development
+## Development baseline
 
 Authoritative documents:
-[Product Requirements](https://app.notion.com/p/425da2b2a80f81ac8676ccb3d7075c32),
-[Technical Research](https://app.notion.com/p/426da2b2a80f818f805fdafab5186821),
-[Architecture & UX](https://app.notion.com/p/426da2b2a80f81609f9eda430d93ef82),
-[Detailed Design](https://app.notion.com/p/426da2b2a80f817db7f0cc3c703df5d2),
-and [Development Plan](https://app.notion.com/p/426da2b2a80f81a4ad92fbe39c47309b).
 
-Current baselines: NB-PR-20261201-R8, NB-TR-20261201-R6,
-NB-ARCH-20261201-R10, NB-DD-20261201-D7, NB-DEV-20261201-R6,
-Main R7 / Unified Dialog R4.
+- Product Requirements: NB-PR-20261201-R8
+- Technical Research: NB-TR-20261201-R6
+- Architecture & UX: NB-ARCH-20261201-R10
+- Detailed Design: NB-DD-20261201-D7
+- Development Plan: NB-DEV-20261202-R7
+- UI geometry: Main R7 / Unified Dialog R4
 
-In the source repository:
+The source repository uses Python 3.10-3.12 and `uv.lock`. Runtime dependencies
+are Textual 8.2.8, sshuttle 2.0.0, proxy.py 2.4.10, and ruamel.yaml 0.19.1.
+Formal dependency provenance, licenses, portable assembly, and platform
+qualification are PS-05 work.
 
 ```bash
 uv sync --locked
@@ -36,75 +35,166 @@ uv run --locked python -m unittest discover -s tests -p 'test_*.py' -v
 ./scripts/check.sh
 ```
 
-The supported interpreter range is Python 3.10 through 3.12. Development uses
-`uv.lock`; target packaging is a later PS-05 concern.
-
 ## Configuration
 
-Network Bridge now has one YAML configuration model. The default path is
-`$XDG_CONFIG_HOME/network-bridge/config.yaml` or, when XDG_CONFIG_HOME is
-unset, `~/.config/network-bridge/config.yaml`.
+Network Bridge uses one YAML configuration. There is no Profile or JSON
+compatibility path.
 
-An explicit configuration is loaded with:
+Default file:
+
+```text
+$XDG_CONFIG_HOME/network-bridge/config.yaml
+```
+
+or, when `XDG_CONFIG_HOME` is unset:
+
+```text
+~/.config/network-bridge/config.yaml
+```
+
+The first Save creates the default private directory when necessary. An
+explicit configuration must already exist:
 
 ```bash
 uv run --locked python -m network_bridge --config /absolute/path/config.yaml
 ```
 
-An explicitly supplied file must already exist and pass validation. If the
-default file is absent, the application starts with an empty in-memory Direct
-configuration. The PS-03 TUI supports `/config reload`; configuration forms,
-Save/Save As, and the complete General/Network/Bridge settings flow are PS-04
-work. There is no Profile or JSON user-configuration compatibility path.
+The Settings dialog contains three groups:
 
-No access is started automatically. Use `/help` for the current command set
-and `/status` to inspect actual owned resources.
+- **General** — configuration path, Load, Reload, Save, and Save As.
+- **Network** — Direct/Bridged topology, Bridge SSH endpoint, and Remote entries.
+- **Bridge** — DDS, TCP mappings/ranges, Internet, Files, and the common feature
+  parameters.
 
-## Current operation boundary
+Fields not expanded into the common form, such as explicit DDS Built-in Topic
+QoS, remain in the same Config and are preserved by YAML round-trip Save/Save
+As. Saving never starts a capability. A scope-changing Save is rejected while
+the affected native resource is active.
 
-At this checkpoint:
+## Main operation flow
 
-- `/shell TARGET` opens native OpenSSH for a configured target.
-- `/files TARGET` opens native SFTP for a configured target.
-- `/dds status|stop` exposes current DDS state/stop; start and Preview UI
-  integration resume in PS-04.
-- `/internet status|stop` exposes current Internet state/stop; start UI
-  integration resumes in PS-04.
-- `/tcp status` reports the current boundary. Transparent TCP remains
-  unavailable until the ordinary-user sudo/NAT qualification gate passes;
-  independent Port Mapping integration resumes in PS-04.
-- `/disconnect` stops resources owned by the current session and `/exit`
-  performs controlled shutdown.
+The main screen keeps the Main R7 layout:
 
-Credentials remain owned by native OpenSSH and are not stored by Network
-Bridge. Host-key verification remains an OpenSSH trust decision. The
-application does not maintain a persistent Risk Journal; concrete startup
-owners that fail cleanup are retained in the running Session for retry.
+```text
+Header
+Network: Local / optional Bridge / Remote
+Bridge: DDS / TCP / Internet / Shell / Files
+Command
+```
 
-## Tests and retained evidence
+Feature rows open task-specific dialogs. Slash commands call the same Session
+operations.
 
-The active unit/targeted test set covers YAML configuration, DDS generation and
-directory behavior, process/network helpers, Session ownership and cancellation,
-SSH cleanup, terminal handoff, transparent-scope validation, and the current
-TUI geometry/commands. Historical integration scripts for superseded Profile,
-managed-transfer, and request-transaction contracts are no longer active tests;
-Git history remains the source of record, with local ignored copies retained
-only as migration evidence.
+### DDS
 
-For source-mode DDS, place independently verified DDS Router AppImages under
-`network_bridge/tools/ddsrouter/` (ignored by Git) when running the relevant
-DDS work. Do not run integration experiments against a live robot network
-without an isolated and explicitly authorized test scope.
+DDS supports Preview and Access with one concrete owner at a time.
 
-## Qualification and release
+```text
+/dds status
+/dds preview confirm [trust]
+/dds start confirm [trust]
+/dds stop
+/dds env humble
+/dds env jazzy
+/dds shell humble
+/dds shell jazzy
+```
 
-There is no current qualified portable release. ARM64 hardware qualification,
-robot-network qualification, the ordinary-user sudo/NAT gate, full PS-04 TUI
-integration, and final packaging remain pending.
+`confirm` explicitly confirms the selected source/network isolation and traffic
+budget. `trust` allows native OpenSSH to ask about a previously unknown Host
+Key on a Bridged path; it never disables Host Key verification.
 
-The existing release-assembly code is not part of this PS-03 checkpoint
-acceptance and will be reconciled with the final locked dependency closure in
-PS-05. Do not treat a locally assembled candidate as a qualified release.
+Preview creates only the source-side LAN participant and Echo discovery. It
+does not create the Local/WAN data path. Access uses the saved All/Allowlist/
+Blocklist policy, including Allowlist + Blocklist precedence, and exposes a
+private Local Loopback DDS environment. The generated `env.sh` and Fast DDS XML
+are removed with the owned DDS access.
+
+DDS Router AppImages are not committed to the source repository. Source-mode
+DDS expects independently verified artifacts under:
+
+```text
+network_bridge/tools/ddsrouter/
+```
+
+PS-05 assembles the final portable artifacts.
+
+### TCP
+
+Transparent TCP remains unavailable until the sudo/NAT qualification gate
+passes. Saved OpenSSH mappings are independent of that gate:
+
+```text
+/tcp status
+/tcp start INDEX [confirm-reverse] [trust]
+/tcp stop MAPPING_UUID
+```
+
+Each mapping owns an independent SSH transport. Local and reverse listeners are
+verified as loopback listeners. Reverse mapping requires explicit confirmation
+of the trusted remote loopback policy.
+
+### Internet
+
+```text
+/internet status
+/internet start confirm [trust]
+/internet stop
+```
+
+Direct mode owns a loopback proxy.py process and an independent SSH reverse
+mapping. Proxy mode reuses the explicitly configured existing HTTP/Mixed proxy
+and owns only the reverse transport. Network Bridge does not change global proxy
+settings.
+
+### Shell and Files
+
+```text
+/shell TARGET [trust]
+/files TARGET [trust]
+```
+
+Both use the native controlling terminal and system OpenSSH. `trust` means
+`StrictHostKeyChecking=ask` for that first-use interaction. Normal connections
+use strict checking against Network Bridge's private `known_hosts`. Passwords,
+key passphrases, and Host Key confirmation remain owned by OpenSSH.
+
+Files is native SFTP: browsing, directory transfer, `put/get`, `reget/reput`,
+progress, cancellation, and rate limiting remain upstream SFTP behavior rather
+than application-managed transfer transactions.
+
+## Session and cleanup
+
+`/status` reports concrete Session owners. `/disconnect` stops resources owned
+by the current process. `/exit` performs the same cleanup before leaving.
+
+The implementation keeps one withdrawal task per concrete owner. Concurrent
+stop/disconnect callers join that task; canceled startup cannot lose a known
+cleanup owner; and closing the Session prevents a terminal operation from
+becoming active after shutdown has begun. Unknown cleanup remains visible as
+Cleanup Pending and is not guessed away.
+
+The application does not maintain a persistent Risk Journal. The only currently
+unresolved high-risk gate is the ordinary-user transparent NAT path; it remains
+disabled rather than being simulated as qualified.
+
+## Current qualification boundary
+
+Implemented source behavior and targeted tests do **not** constitute the final
+portable release qualification. PS-05 still owns:
+
+- dependency source/provenance and license closure;
+- portable directory and launcher assembly;
+- the fixed amd64/arm64 DDS Router artifacts;
+- Ubuntu 22.04/24.04 platform checks;
+- real ARM64 qualification;
+- representative Ethernet/Wi-Fi/mixed-path checks;
+- real ordinary-user sudo/NAT validation;
+- representative real robot/network qualification;
+- final manifest, SHA256SUMS, package size, and release documentation.
+
+Any condition that cannot be exercised on available hardware remains explicitly
+Qualification Pending rather than being inferred from unit tests or QEMU.
 
 ## License
 

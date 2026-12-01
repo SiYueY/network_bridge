@@ -1,7 +1,8 @@
-"""Minimal Textual front end for the PS-03 direct Session model."""
+"""Production Textual front end for concrete Network Bridge operations."""
 
 from __future__ import annotations
 
+import shlex
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -14,11 +15,19 @@ from textual.events import Blur, Enter, Focus, Leave, Resize
 from textual.geometry import Size
 from textual.widgets import Button, Input, OptionList, Static
 
-from network_bridge.config import FileStamp, load
-from network_bridge.model import Cleanup, Config, OperationError
+from network_bridge.config import FileStamp, load, save
+from network_bridge.model import Cleanup, Config, ErrorCode, OperationError
 from network_bridge.network import addresses
 from network_bridge.session import Session
 from network_bridge.tui.commands import COMMANDS, parse, suggestions
+from network_bridge.tui.dialogs import (
+    ChoiceDialog,
+    ConfirmDialog,
+    MappingDialog,
+    SettingsDialog,
+    SettingsResult,
+    TargetDialog,
+)
 
 FEATURES = (
     ("dds", "⇄", "DDS"),
@@ -73,7 +82,7 @@ class IconButton(Button):
 
 
 class BridgeApp(App):
-    """Current-model TUI; full configuration forms are intentionally PS-04."""
+    """Single-session production TUI backed only by real Session state."""
 
     CSS_PATH = Path(__file__).with_name("app.tcss")
     BINDINGS = [
@@ -152,7 +161,9 @@ class BridgeApp(App):
     def _resize_layout(self, size: Size | None = None) -> None:
         size = self.size if size is None else size
         small = size.width < 80 or size.height < 24
-        self.query_one("#workspace").display = not small
+        workspace = self.query_one("#workspace")
+        workspace.display = not small
+        workspace.set_class(not small and size.width >= 120, "expanded")
         self.query_one("#resize-message").display = small
 
     def _targets(self) -> tuple[str, ...]:
@@ -284,29 +295,307 @@ class BridgeApp(App):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         key = event.button.id
-        if key in {"settings"}:
-            self.action_show_help()
+        if key == "settings":
+            self.run_worker(self._settings(), exclusive=True, exit_on_error=False)
         elif key == "connect":
-            command = "/disconnect" if self.session.snapshot().units else "/status"
-            self.run_worker(self.execute(command), exclusive=True, exit_on_error=False)
+            self.run_worker(self._connect(), exclusive=True, exit_on_error=False)
         elif key == "feature-dds":
-            self.run_worker(
-                self.execute("/dds status"), exclusive=True, exit_on_error=False
-            )
+            self.run_worker(self._dds_dialog(), exclusive=True, exit_on_error=False)
         elif key == "feature-tcp":
-            self.run_worker(
-                self.execute("/tcp status"), exclusive=True, exit_on_error=False
-            )
+            self.run_worker(self._tcp_dialog(), exclusive=True, exit_on_error=False)
         elif key == "feature-internet":
             self.run_worker(
-                self.execute("/internet status"), exclusive=True, exit_on_error=False
+                self._internet_dialog(), exclusive=True, exit_on_error=False
             )
-        elif key in {"feature-shell", "feature-files"}:
-            self.notify(f"Use /{key.removeprefix('feature-')} TARGET.")
-        elif key == "network-button":
+        elif key == "feature-shell":
+            self.run_worker(
+                self._target_dialog("shell"), exclusive=True, exit_on_error=False
+            )
+        elif key == "feature-files":
+            self.run_worker(
+                self._target_dialog("files"), exclusive=True, exit_on_error=False
+            )
+        elif key in {"network-button", "local", "middle", "remote"}:
+            self.run_worker(self._settings(), exclusive=True, exit_on_error=False)
+
+    async def _settings(self) -> None:
+        try:
+            result = await self.push_screen_wait(
+                SettingsDialog(self.config_path, self.session.config)
+            )
+            if result is None:
+                return
+            await self._apply_settings(result)
+        except (OperationError, ValueError, OSError) as exc:
+            self._notify_error(exc)
+        finally:
+            self.refresh_snapshot()
+
+    async def _apply_settings(self, result: SettingsResult) -> None:
+        if result.action in {"load", "reload"}:
+            config, stamp = load(result.path)
+            await self.session.apply_config(config)
+            self.config_path = result.path
+            self.config_stamp = stamp
+            self.notify(f"Configuration {result.action}ed: {result.path}")
+            return
+        if result.config is None:
+            raise ValueError("Settings did not return a configuration.")
+        candidate = await self.session.check_config(result.config)
+        target_stamp = self.config_stamp if result.action == "save" else None
+        if result.action == "save-as" and result.replace_target:
+            _, target_stamp = load(result.path)
+        try:
+            stamp = save(
+                result.path,
+                candidate,
+                baseline=target_stamp,
+                source=self.config_stamp,
+            )
+        except OperationError as exc:
+            if exc.code is not ErrorCode.PERSISTENCE_UNCERTAIN:
+                raise
+            disk, stamp = load(result.path)
+            if disk != candidate:
+                raise
+            await self.session.apply_config(candidate)
+            self.config_path = result.path
+            self.config_stamp = stamp
             self.notify(
-                f"{self.session.config.network.topology.title()} · {self.config_path}"
+                "Configuration content is current, but directory durability was not "
+                "confirmed.",
+                severity="warning",
+                timeout=10,
             )
+            return
+        await self.session.apply_config(candidate)
+        self.config_path = result.path
+        self.config_stamp = stamp
+        self.notify(f"Configuration saved: {result.path}")
+
+    async def _connect(self) -> None:
+        if self.session.snapshot().units:
+            choice = await self.push_screen_wait(
+                ChoiceDialog(
+                    "Connect / Disconnect",
+                    (
+                        ("Open DDS controls", "dds"),
+                        ("Open TCP controls", "tcp"),
+                        ("Open Internet controls", "internet"),
+                        ("Disconnect all owned resources", "disconnect"),
+                    ),
+                )
+            )
+        else:
+            choice = await self.push_screen_wait(
+                ChoiceDialog(
+                    "Connect",
+                    (
+                        ("DDS Access", "dds"),
+                        ("TCP Port Mapping", "tcp"),
+                        ("Internet Access", "internet"),
+                    ),
+                )
+            )
+        if choice == "dds":
+            await self._dds_dialog()
+        elif choice == "tcp":
+            await self._tcp_dialog()
+        elif choice == "internet":
+            await self._internet_dialog()
+        elif choice == "disconnect":
+            await self.execute("/disconnect")
+
+    async def _dds_dialog(self) -> None:
+        unit = next(
+            (item for item in self.session.snapshot().units if item.kind == "dds"),
+            None,
+        )
+        if unit is None:
+            choice = await self.push_screen_wait(
+                ChoiceDialog(
+                    "DDS Access",
+                    (
+                        ("Preview source discovery", "preview"),
+                        ("Start saved/manual Access scope", "start"),
+                    ),
+                )
+            )
+            if choice in {"preview", "start"}:
+                policy = self.session.config.dds
+                if policy is None:
+                    raise ValueError("DDS is not configured.")
+                message = (
+                    f"LAN domain {policy.lan_domain} on {policy.lan_interface}; "
+                    f"Loopback domain {policy.loopback_domain}. "
+                    "Confirm that the selected source/network scope is isolated and "
+                    "the traffic/resource budget is acceptable."
+                )
+                confirm = await self.push_screen_wait(
+                    ConfirmDialog(
+                        "DDS Preview" if choice == "preview" else "DDS Access",
+                        message,
+                        confirm_label="Preview" if choice == "preview" else "Start",
+                        trust=self.session.config.network.topology == "bridged",
+                    )
+                )
+                if confirm.confirmed:
+                    await self.session.start_dds(
+                        preview=choice == "preview",
+                        source_isolated=True,
+                        budget_confirmed=True,
+                        interactive_auth=True,
+                        trust=confirm.trust,
+                    )
+                    self.notify(
+                        "DDS Preview started."
+                        if choice == "preview"
+                        else "DDS Access started."
+                    )
+            return
+
+        choices = [("Stop DDS " + (unit.mode or unit.state), "stop")]
+        if unit.mode == "Access":
+            choices.extend(
+                (
+                    ("Show Humble environment", "env-humble"),
+                    ("Show Jazzy environment", "env-jazzy"),
+                    ("Open Humble Local shell", "shell-humble"),
+                    ("Open Jazzy Local shell", "shell-jazzy"),
+                )
+            )
+        choice = await self.push_screen_wait(ChoiceDialog("DDS", tuple(choices)))
+        if choice == "stop":
+            result = await self.session.stop_dds()
+            self.notify(f"DDS {result.state}.")
+        elif choice and choice.startswith("env-"):
+            profile = choice.removeprefix("env-")
+            env = self.session.dds_environment(profile)
+            self.notify("source " + shlex.quote(str(env)), timeout=12)
+        elif choice and choice.startswith("shell-"):
+            profile = choice.removeprefix("shell-")
+            status = await self._native(lambda: self.session.open_dds_shell(profile))
+            self.notify(f"DDS Local shell exited with status {status}.")
+
+    async def _tcp_dialog(self) -> None:
+        active = [
+            item for item in self.session.snapshot().units if item.kind == "mapping"
+        ]
+        choices: list[tuple[str, str]] = []
+        intent = self.session.config.tcp
+        if intent is not None and intent.mappings:
+            choices.append(("Start a configured mapping", "start"))
+        choices.extend(
+            (f"Stop {item.unit_id} ({item.endpoint or item.state})", item.unit_id)
+            for item in active
+        )
+        choices.append(("Transparent TCP status", "transparent"))
+        choice = await self.push_screen_wait(ChoiceDialog("TCP Access", tuple(choices)))
+        if choice == "start":
+            mapping = await self.push_screen_wait(
+                MappingDialog(intent.mappings if intent is not None else ())
+            )
+            if mapping is None:
+                return
+            selected = intent.mappings[mapping.index - 1]
+            if selected.direction == "reverse" and not mapping.confirm_reverse:
+                raise ValueError(
+                    "Reverse mapping requires explicit loopback-policy confirmation."
+                )
+            unit_id = await self.session.add_mapping(
+                selected,
+                reverse_policy_confirmed=mapping.confirm_reverse,
+                interactive_auth=True,
+                trust=mapping.trust,
+            )
+            unit = next(
+                item
+                for item in self.session.snapshot().units
+                if item.unit_id == unit_id
+            )
+            self.notify(f"Mapping {unit_id} ready at {unit.endpoint}.")
+        elif choice == "transparent":
+            self.notify(
+                "Transparent TCP is unavailable until the ordinary-user sudo/NAT "
+                "qualification gate passes.",
+                severity="warning",
+                timeout=10,
+            )
+        elif choice:
+            result = await self.session.remove_mapping(choice)
+            self.notify(f"Mapping {choice} {result.state}.")
+
+    async def _internet_dialog(self) -> None:
+        active = next(
+            (item for item in self.session.snapshot().units if item.kind == "internet"),
+            None,
+        )
+        if active is not None:
+            choice = await self.push_screen_wait(
+                ChoiceDialog(
+                    "Internet Access",
+                    (
+                        (f"Current endpoint: {active.endpoint}", "status"),
+                        ("Stop Internet Access", "stop"),
+                    ),
+                )
+            )
+            if choice == "stop":
+                result = await self.session.stop_internet()
+                self.notify(f"Internet {result.state}.")
+            return
+        intent = self.session.config.internet
+        if intent is None:
+            raise ValueError("Internet Access is not configured.")
+        confirm = await self.push_screen_wait(
+            ConfirmDialog(
+                "Internet Access",
+                f"Target {intent.target}; mode {intent.mode}. Confirm the target "
+                "loopback exposure and reverse-forward policy.",
+                confirm_label="Start",
+                trust=True,
+            )
+        )
+        if confirm.confirmed:
+            await self.session.start_internet(
+                reverse_policy_confirmed=True,
+                scope_confirmed=True,
+                interactive_auth=True,
+                trust=confirm.trust,
+            )
+            unit = next(
+                item
+                for item in self.session.snapshot().units
+                if item.kind == "internet"
+            )
+            self.notify(f"Internet ready: {unit.endpoint}", timeout=10)
+
+    async def _target_dialog(self, kind: str) -> None:
+        targets = self._targets()
+        if not targets:
+            raise ValueError("No configured SSH target.")
+        choice = await self.push_screen_wait(
+            TargetDialog(
+                "Remote Shell" if kind == "shell" else "File Transfer", targets
+            )
+        )
+        if choice is None:
+            return
+        if kind == "shell":
+            status = await self._native(
+                lambda: self.session.open_shell(choice.target, trust=choice.trust)
+            )
+            self.notify(f"SSH exited with status {status}.")
+        else:
+            rate = (
+                self.session.config.files.rate_kbit
+                if self.session.config.files is not None
+                else None
+            )
+            status = await self._native(
+                lambda: self.session.open_files(choice.target, rate, trust=choice.trust)
+            )
+            self.notify(f"SFTP exited with status {status}.")
 
     async def _native(self, operation: Callable[[], Awaitable[int]]) -> int:
         error = None
@@ -339,7 +628,10 @@ class BridgeApp(App):
             elif command in {"/status", "/connect"}:
                 snapshot = self.session.snapshot()
                 detail = (
-                    ", ".join(f"{item.kind}:{item.state}" for item in snapshot.units)
+                    ", ".join(
+                        f"{item.kind}:{item.mode or item.state}"
+                        for item in snapshot.units
+                    )
                     or "no active capabilities"
                 )
                 self.notify(
@@ -347,32 +639,176 @@ class BridgeApp(App):
                     timeout=8,
                 )
             elif command == "/config":
-                config, stamp = load(self.config_path)
-                await self.session.apply_config(config)
-                self.config_stamp = stamp
-                self.notify("Configuration reloaded.")
+                action = rest[0] if rest else "status"
+                if action == "status":
+                    self.notify(str(self.config_path), timeout=8)
+                elif action == "reload":
+                    config, stamp = load(self.config_path)
+                    await self.session.apply_config(config)
+                    self.config_stamp = stamp
+                    self.notify("Configuration reloaded.")
+                elif action == "load":
+                    path = Path(rest[1]).expanduser().absolute()
+                    config, stamp = load(path)
+                    await self.session.apply_config(config)
+                    self.config_path = path
+                    self.config_stamp = stamp
+                    self.notify(f"Configuration loaded: {path}")
+                elif action == "save":
+                    self.config_stamp = save(
+                        self.config_path,
+                        self.session.config,
+                        baseline=self.config_stamp,
+                    )
+                    self.notify(f"Configuration saved: {self.config_path}")
+                elif action == "save-as":
+                    path = Path(rest[1]).expanduser().absolute()
+                    target_stamp = None
+                    if len(rest) == 3:
+                        _, target_stamp = load(path)
+                    self.config_stamp = save(
+                        path,
+                        self.session.config,
+                        baseline=target_stamp,
+                        source=self.config_stamp,
+                    )
+                    self.config_path = path
+                    self.notify(f"Configuration saved as: {path}")
             elif command == "/dds":
-                if rest and rest[0] == "stop":
+                action = rest[0] if rest else "status"
+                if action == "status":
+                    units = [
+                        u for u in self.session.snapshot().units if u.kind == "dds"
+                    ]
+                    if not units:
+                        self.notify("DDS Idle.")
+                    else:
+                        unit = units[0]
+                        count = len(unit.topics)
+                        suffix = (
+                            " · discovery incomplete"
+                            if unit.discovery_incomplete
+                            else ""
+                        )
+                        self.notify(
+                            f"DDS {unit.mode or unit.state} · {count} topic(s){suffix}",
+                            timeout=8,
+                        )
+                elif action in {"preview", "start"}:
+                    trust = "trust" in rest[1:]
+                    unit_id = await self.session.start_dds(
+                        preview=action == "preview",
+                        source_isolated=True,
+                        budget_confirmed=True,
+                        interactive_auth=True,
+                        trust=trust,
+                    )
+                    self.notify(
+                        f"DDS {'Preview' if action == 'preview' else 'Access'} started ({unit_id})."
+                    )
+                elif action == "stop":
                     result = await self.session.stop_dds()
                     self.notify(f"DDS {result.state}.")
-                else:
-                    self.notify("DDS start/preview interaction resumes in PS-04.")
+                elif action == "env":
+                    env = self.session.dds_environment(rest[1])
+                    self.notify("source " + shlex.quote(str(env)), timeout=12)
+                elif action == "shell":
+                    status = await self._native(
+                        lambda: self.session.open_dds_shell(rest[1])
+                    )
+                    self.notify(f"DDS Local shell exited with status {status}.")
             elif command == "/tcp":
-                self.notify(
-                    "Transparent TCP unavailable until ordinary-user sudo/NAT qualification; "
-                    "Port Mapping integration resumes in PS-04."
-                )
+                action = rest[0] if rest else "status"
+                if action == "status":
+                    mappings = [
+                        item
+                        for item in self.session.snapshot().units
+                        if item.kind == "mapping"
+                    ]
+                    saved = (
+                        len(self.session.config.tcp.mappings)
+                        if self.session.config.tcp is not None
+                        else 0
+                    )
+                    self.notify(
+                        f"{len(mappings)} active mapping(s), {saved} configured; "
+                        "Transparent TCP unavailable pending sudo/NAT qualification.",
+                        timeout=10,
+                    )
+                elif action == "start":
+                    intent = self.session.config.tcp
+                    if intent is None:
+                        raise ValueError("TCP is not configured.")
+                    index = int(rest[1]) - 1
+                    if not 0 <= index < len(intent.mappings):
+                        raise ValueError("Configured mapping index is out of range.")
+                    mapping = intent.mappings[index]
+                    if (
+                        mapping.direction == "reverse"
+                        and "confirm-reverse" not in rest[2:]
+                    ):
+                        raise ValueError(
+                            "Reverse mapping requires the confirm-reverse option."
+                        )
+                    unit_id = await self.session.add_mapping(
+                        mapping,
+                        reverse_policy_confirmed="confirm-reverse" in rest[2:],
+                        interactive_auth=True,
+                        trust="trust" in rest[2:],
+                    )
+                    unit = next(
+                        item
+                        for item in self.session.snapshot().units
+                        if item.unit_id == unit_id
+                    )
+                    self.notify(f"Mapping {unit_id} ready at {unit.endpoint}.")
+                elif action == "stop":
+                    result = await self.session.remove_mapping(rest[1])
+                    self.notify(f"Mapping {rest[1]} {result.state}.")
             elif command == "/internet":
-                if rest and rest[0] == "stop":
+                action = rest[0] if rest else "status"
+                if action == "status":
+                    units = [
+                        item
+                        for item in self.session.snapshot().units
+                        if item.kind == "internet"
+                    ]
+                    self.notify(
+                        f"Internet {units[0].state} · {units[0].endpoint}"
+                        if units
+                        else "Internet Idle."
+                    )
+                elif action == "start":
+                    unit_id = await self.session.start_internet(
+                        reverse_policy_confirmed=True,
+                        scope_confirmed=True,
+                        interactive_auth=True,
+                        trust="trust" in rest[1:],
+                    )
+                    unit = next(
+                        item
+                        for item in self.session.snapshot().units
+                        if item.unit_id == unit_id
+                    )
+                    self.notify(f"Internet ready: {unit.endpoint}", timeout=10)
+                elif action == "stop":
                     result = await self.session.stop_internet()
                     self.notify(f"Internet {result.state}.")
-                else:
-                    self.notify("Internet start interaction resumes in PS-04.")
             elif command == "/shell":
-                status = await self._native(lambda: self.session.open_shell(rest[0]))
+                target = rest[0]
+                status = await self._native(
+                    lambda: self.session.open_shell(
+                        target, trust=len(rest) == 2 and rest[1] == "trust"
+                    )
+                )
                 self.notify(f"SSH exited with status {status}.")
             elif command == "/files":
-                status = await self._native(lambda: self.session.open_files(rest[0]))
+                target = rest[0]
+                status = await self._native(
+                    lambda: self.session.open_files(
+                        target, trust=len(rest) == 2 and rest[1] == "trust"
+                    )
+                )
                 self.notify(f"SFTP exited with status {status}.")
             elif command == "/disconnect":
                 result = await self.session.close()
