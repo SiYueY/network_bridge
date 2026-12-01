@@ -185,7 +185,13 @@ def build(args: argparse.Namespace) -> None:
         # Collect license files from the installed locked wheels and independent
         # reviewed input archive (proxy.py wheel omits the upstream license).
         licenses = release / "LICENSES"
-        shutil.copytree(args.licenses.resolve(), licenses)
+        license_input = args.licenses.resolve()
+        licenses.mkdir()
+        shutil.copytree(license_input / "ddsrouter", licenses / "ddsrouter")
+        shutil.copytree(
+            license_input / "python" / "proxy.py",
+            licenses / "python" / "proxy.py",
+        )
         for distribution in importlib.metadata.distributions(path=[str(vendor)]):
             for relative in distribution.files or ():
                 if any(
