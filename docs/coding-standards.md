@@ -65,10 +65,10 @@ Do not add boilerplate comments or speculative abstractions.
   Native SSH remote command encoding follows its separate DD contract.
 - Bound waits, output/log buffers, retries and concurrent operations; use
   monotonic time for elapsed/deadline logic. Do not block the Textual event loop.
-- Preserve generation/request identity and cancellation semantics. Release
-  only owned resources, drain pipes and reap children; propagate cancellation
-  after cleanup. No broad pkill, killall, global firewall restoration or unsafe
-  retries; enforce DD's exact resource and TTY contracts.
+- Preserve concrete operation identity and cancellation semantics. Release only
+  owned resources, drain pipes and reap children; propagate cancellation after
+  cleanup. No broad pkill, killall, global firewall restoration or unsafe retries;
+  enforce DD's exact resource and TTY contracts.
 - Use standard logging and existing bounded/redacted event paths; no password,
   token, private key, business payload or sensitive argv in logs. Do not print
   diagnostics directly over the active TUI. Credentials stay in native SSH
@@ -78,51 +78,40 @@ Do not add boilerplate comments or speculative abstractions.
 
 ### 2.4 Ownership, states and error boundaries
 
-- Persisted intent, prepared scope, live owner and immutable snapshot are distinct.
-  Session coordinates authorization and ownership; each native module verifies
-  and releases its own resources. UI code must not create native SSH configuration
-  or manage native processes. Do not introduce generic managers or protocols to
-  hide concrete ownership.
-- Use closed string-valued types for operation, unit, session, commit and
-  verification states. Keep serialized values compatible with the design.
-  Never infer cleanup success from business success, leader exit or a vanished
-  UI row. A late or failed startup must retain its concrete owner until actual
-  withdrawal is confirmed.
-- One owner completes each withdrawal. Concurrent stop/disconnect callers join
-  that task; canceling a waiter does not cancel resource cleanup. Transfer a
-  prepared management handle before awaiting the next owner. A finite task
-  publishes its final result only after its owned transport is retired.
-- A prepared request retains one owner across preparation, confirmation, startup
-  and retirement. Use the actual completion Task for finite work rather than a
-  parallel notification Future. Derive withdrawal state from its active task.
-- An SSH management handle owns only the private workspace it created; do not
-  infer directory ownership from an externally supplied ControlPath. Distinguish
-  retained in-memory owners from unknown historical risk. Discard a verified
-  local download stage locally; only upload-stage removal needs remote access.
-- Native startup failures with a known owner must carry that actual owner to
-  Session, including failures inside composite DDS or Internet startup. Never
-  substitute an anonymous Pending result for a known, retryable owner.
-- Persist the exact risky deployment intent before creation; intent is not
-  ownership. Historical records and uncertain journal writes block new
-  operations at the Session boundary. Only verified current owners may retire
-  their records; do not attempt general cross-process recovery.
-- Treat file publication, content verification and transport/stage cleanup as
-  independent facts. Do not report a committed file as uncommitted when a
-  cancellation or diagnostic failure occurs after its publication point.
-  Preserve uncertain stages and their evidence; never retry an unknown commit.
-- Validate actual destination and the content of a pinned SSH configuration,
-  not just the Host descriptor. Use one static validation rule at configuration
-  and runtime boundaries, then add separately observed dynamic facts.
-- Normalize expected native and input failures to OperationError. At Session
-  boundaries, return OpResult for expected business failure; an unexpected
-  exception must retain uncertain ownership and produce INTERNAL_ERROR or
-  CLEANUP_PENDING. Broad Exception catches are allowed at explicit cleanup and
-  reporting boundaries, not as generic control flow. Cancellation must remain
-  distinguishable from ordinary failure.
-- Name timeouts and limits where their units or semantics are otherwise unclear.
-  Prefer short cohesive functions and local domain names to mechanical LOC limits.
-  Document non-obvious ownership, locking, cancellation and commit points;
-  avoid repeating annotations or syntax in comments.
+- Persisted Config intent, live native owners and immutable UI snapshots are
+  distinct. Session coordinates concrete start/stop/status operations; each backend
+  owns and releases its actual native resources. UI code must not create SSH
+  configuration or manage native processes directly.
+- Do not introduce prepared requests, commit/verification state machines, generic
+  operation registries, resource graphs or recovery transactions. Add a local task
+  or value only when a concrete operation needs it.
+- A native startup that has created a concrete owner must never lose that owner.
+  StartupCleanupError and equivalent SSH cleanup failures carry the actual owner
+  back to Session, including cancellation and composite DDS/Internet startup.
+- One owner has one active withdrawal task. Concurrent stop/disconnect callers join
+  that task; canceling a waiter must not cancel resource cleanup. Cleanup Pending
+  keeps the concrete owner visible and retryable until withdrawal is confirmed.
+- Session closing prevents new starts before their first await. A start or terminal
+  operation that finishes preparation after close begins must retire its own owner
+  instead of becoming Ready/Active.
+- An SSH management handle owns only the private workspace and process it created;
+  never infer ownership from an externally supplied ControlPath or kill unrelated
+  user connections. Shell/SFTP remain native finite terminal tasks, not persistent
+  Session resource objects.
+- Configuration persistence has a local commit boundary: validate the complete
+  Config, protect source/target baselines, atomically replace the file, and report
+  post-replace durability uncertainty explicitly. Do not build a generic commit
+  framework around this file-specific requirement.
+- Validate actual destination and the content of pinned SSH configuration, not only
+  its Host descriptor. Static configuration validation and separately observed
+  dynamic network facts remain distinct.
+- Normalize expected native/input failures to OperationError. Unexpected exceptions
+  at cleanup/reporting boundaries must preserve uncertain ownership and produce an
+  explicit failure/Pending result. Cancellation remains distinguishable from
+  ordinary failure.
+- Name timeouts and limits where units or semantics are otherwise unclear. Prefer
+  short cohesive functions and local domain names to mechanical LOC limits.
+  Document non-obvious ownership, locking, cancellation and persistence points.
 
 ### 2.5 Application diagnostics
 
@@ -133,19 +122,18 @@ DEBUG. Do not configure logging in a business module.
 
 | Level | Use |
 | --- | --- |
-| DEBUG | Bounded diagnostic details and request lifecycle |
+| DEBUG | Bounded diagnostic details and concrete operation lifecycle |
 | INFO | Meaningful operation, unit, and application transitions |
 | WARNING | Expected failures, timeouts, incomplete evidence |
 | ERROR | Internal failure, failed or unconfirmed cleanup |
 | CRITICAL | A critical safety invariant cannot be maintained |
 
 Use lazy formatting with a stable English message and named correlation fields
-(session, request, unit, code, cleanup) where available. Report exception types
+(session, unit, code, cleanup) where available. Report exception types
 and known error codes, not arbitrary exception text or raw argv. Never persist
 credentials, private key contents, SSH authentication streams, DDS business
 payloads, file contents or unrestricted native stdout/stderr. Native output
-buffers and the recovery journal have separate contracts; neither is a log.
-Do not log every poll, discovery sample or file chunk.
+buffers are bounded operation evidence, not logs or recovery authority. Do not log every poll, discovery sample or file chunk.
 
 The private XDG state directory contains logs/network-bridge.log and at most
 two rotated backups (2 MiB each, 0600 files, 0700 directory). Do not place logs

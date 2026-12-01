@@ -102,6 +102,7 @@ class Session:
         self._lock = asyncio.Lock()
         self._units: dict[str, _Owned] = {}
         self._starts: dict[str, asyncio.Task[_Owned]] = {}
+        self._stops: dict[str, asyncio.Task[OpResult]] = {}
         self._tasks: set[asyncio.Task[int]] = set()
         self._task_kinds: dict[asyncio.Task[int], str] = {}
         self._pending: list[OpResult] = []
@@ -118,7 +119,11 @@ class Session:
         for unit_id, owned in self._units.items():
             alive = owned.handle.is_alive()
             state = (
-                "Ready" if alive and owned.cleanup is Cleanup.CONFIRMED else "Failed"
+                "Stopping"
+                if unit_id in self._stops
+                else "Ready"
+                if alive and owned.cleanup is Cleanup.CONFIRMED
+                else "Failed"
             )
             endpoint = None
             topics: tuple[tuple[str, str], ...] = ()
@@ -144,7 +149,7 @@ class Session:
             )
         if self._closing:
             state: SessionState = "Stopping"
-        elif units or self._starts or self._tasks:
+        elif units or self._starts or self._stops or self._tasks:
             state = "Active"
         else:
             state = "Idle"
@@ -307,6 +312,24 @@ class Session:
                         async with self._lock:
                             self._units[unit_id] = late
                             self._pending.append(result)
+                elif isinstance(late, StartupCleanupError):
+                    owned = _Owned(
+                        "mapping" if unit_id.startswith("mapping-") else unit_id,
+                        late.owner,
+                        cleanup=Cleanup.PENDING,
+                    )
+                    result = OpResult(
+                        "Unknown",
+                        unit_id=unit_id,
+                        error_code=ErrorCode.CLEANUP_PENDING,
+                        message=str(late),
+                        cleanup=Cleanup.PENDING,
+                    )
+                    async with self._lock:
+                        self._units[unit_id] = owned
+                        if result not in self._pending:
+                            self._pending.append(result)
+                        self._last_failure = result
                 raise
             async with self._lock:
                 retire = self._closing or self._starts.get(unit_id) is not task
@@ -511,26 +534,26 @@ class Session:
         target: str,
         callback: Callable[[SshPath], Awaitable[int]],
     ) -> int:
-        async with self._lock:
-            if self._closing:
-                raise OperationError(ErrorCode.BUSY, "Session is stopping")
-        path, entry = await self._target(target, interactive=True)
-
         async def run() -> int:
+            path, entry = await self._target(target, interactive=True)
             try:
                 return await callback(path)
             finally:
                 if entry is not None:
                     await self._release_entry(entry)
 
-        task = asyncio.create_task(run())
-        self._tasks.add(task)
-        self._task_kinds[task] = kind
+        async with self._lock:
+            if self._closing:
+                raise OperationError(ErrorCode.BUSY, "Session is stopping")
+            task = asyncio.create_task(run())
+            self._tasks.add(task)
+            self._task_kinds[task] = kind
         try:
             return await task
         finally:
-            self._tasks.discard(task)
-            self._task_kinds.pop(task, None)
+            async with self._lock:
+                self._tasks.discard(task)
+                self._task_kinds.pop(task, None)
 
     async def open_shell(self, target: str, *, proxy: bool = False) -> int:
         proxy_port = None
@@ -562,24 +585,36 @@ class Session:
             lambda path: open_native(self._terminal, path, rate_kbit),
         )
 
+    async def _finish_stop(self, unit_id: str, owned: _Owned) -> OpResult:
+        result = replace(await self._withdraw(owned), unit_id=unit_id)
+        async with self._lock:
+            if self._units.get(unit_id) is owned:
+                if result.cleanup is Cleanup.CONFIRMED:
+                    self._units.pop(unit_id, None)
+                    self._pending = [
+                        item for item in self._pending if item.unit_id != unit_id
+                    ]
+                elif result not in self._pending:
+                    self._pending.append(result)
+            self._stops.pop(unit_id, None)
+        return result
+
     async def _stop(self, unit_id: str, *, expected: str | None = None) -> OpResult:
         async with self._lock:
-            owned = self._units.get(unit_id)
-            if owned is None:
-                return OpResult("Stopped")
-            if expected is not None and owned.kind != expected:
-                raise OperationError(ErrorCode.INVALID_SCOPE, "Wrong capability id")
-        result = await self._withdraw(owned)
-        result = replace(result, unit_id=unit_id)
-        async with self._lock:
-            if result.cleanup is Cleanup.CONFIRMED:
-                self._units.pop(unit_id, None)
-                self._pending = [
-                    item for item in self._pending if item.unit_id != unit_id
-                ]
-            elif result not in self._pending:
-                self._pending.append(result)
-        return result
+            task = self._stops.get(unit_id)
+            if task is None:
+                owned = self._units.get(unit_id)
+                if owned is None:
+                    return OpResult("Stopped")
+                if expected is not None and owned.kind != expected:
+                    raise OperationError(ErrorCode.INVALID_SCOPE, "Wrong capability id")
+                task = asyncio.create_task(self._finish_stop(unit_id, owned))
+                self._stops[unit_id] = task
+            elif expected is not None:
+                owned = self._units.get(unit_id)
+                if owned is not None and owned.kind != expected:
+                    raise OperationError(ErrorCode.INVALID_SCOPE, "Wrong capability id")
+        return await asyncio.shield(task)
 
     async def close(self) -> OpResult:
         async with self._lock:

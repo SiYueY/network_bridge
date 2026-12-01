@@ -10,6 +10,7 @@ import stat
 import tempfile
 from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass, fields, is_dataclass
+from fnmatch import fnmatchcase
 from ipaddress import IPv4Address
 from pathlib import Path
 from types import UnionType
@@ -212,14 +213,34 @@ def _host(host: Host | None) -> None:
 
 
 def _exact(rule: TopicRule | Builtin) -> bool:
-    return rule.type is not None and not any(
-        char in rule.name + rule.type for char in "*?[]"
+    return (
+        type(rule.name) is str
+        and type(rule.type) is str
+        and _string(rule.name)
+        and _string(rule.type)
+        and not any(char in rule.name + rule.type for char in "*?[]")
+    )
+
+
+def _topic_rule(rule: TopicRule) -> None:
+    _require(type(rule.name) is str and _string(rule.name), "Invalid DDS topic rule")
+    _require(
+        rule.type is None or (type(rule.type) is str and _string(rule.type)),
+        "Invalid DDS topic type",
+    )
+
+
+def _matches(rule: TopicRule, builtin: Builtin) -> bool:
+    return fnmatchcase(builtin.name, rule.name) and (
+        rule.type is None or fnmatchcase(builtin.type, rule.type)
     )
 
 
 def validate_dds(intent: DdsIntent) -> None:
     _require(
-        0 <= intent.lan_domain <= 232
+        type(intent.lan_domain) is int
+        and type(intent.loopback_domain) is int
+        and 0 <= intent.lan_domain <= 232
         and 0 <= intent.loopback_domain <= 232
         and intent.lan_domain != intent.loopback_domain,
         "Invalid DDS domains",
@@ -230,13 +251,11 @@ def validate_dds(intent: DdsIntent) -> None:
     _port(intent.local_wan_port)
     _require(intent.filtering in {"all", "allowlist", "blocklist"}, "Invalid filtering")
     _require(intent.trigger in {"reader", "any"}, "Invalid discovery trigger")
+    for rule in (*intent.allowlist, *intent.blocklist):
+        _topic_rule(rule)
     _require(
         (intent.filtering == "all" and not intent.allowlist and not intent.blocklist)
-        or (
-            intent.filtering == "allowlist"
-            and bool(intent.allowlist)
-            and not intent.blocklist
-        )
+        or (intent.filtering == "allowlist" and bool(intent.allowlist))
         or (
             intent.filtering == "blocklist"
             and not intent.allowlist
@@ -245,10 +264,14 @@ def validate_dds(intent: DdsIntent) -> None:
         "Inconsistent DDS rules",
     )
     _require(
-        intent.history_depth is None or intent.history_depth > 0,
+        intent.history_depth is None
+        or (type(intent.history_depth) is int and intent.history_depth > 0),
         "Invalid history depth",
     )
-    _require(intent.threads is None or intent.threads > 0, "Invalid threads")
+    _require(
+        intent.threads is None or (type(intent.threads) is int and intent.threads > 0),
+        "Invalid threads",
+    )
     _require(
         not intent.reclaim
         or (
@@ -264,8 +287,28 @@ def validate_dds(intent: DdsIntent) -> None:
             _exact(builtin)
             and builtin.reliability in {"reliable", "best_effort"}
             and builtin.durability in {"volatile", "transient_local"}
-            and builtin.history_depth > 0,
+            and type(builtin.history_depth) is int
+            and builtin.history_depth > 0
+            and all(
+                value is None or type(value) is bool
+                for value in (builtin.keyed, builtin.partitions, builtin.ownership)
+            ),
             "Invalid Builtin QoS",
+        )
+        allowed = (
+            intent.filtering == "all"
+            or (
+                intent.filtering == "allowlist"
+                and any(_matches(rule, builtin) for rule in intent.allowlist)
+            )
+            or (
+                intent.filtering == "blocklist"
+                and not any(_matches(rule, builtin) for rule in intent.blocklist)
+            )
+        )
+        blocked = any(_matches(rule, builtin) for rule in intent.blocklist)
+        _require(
+            allowed and not blocked, "Builtin topic is outside the authorized scope"
         )
 
 
@@ -362,23 +405,67 @@ def _parse(raw: object) -> Config:
 
 
 def validate(config: Config) -> Config:
-    """Validate programmatic configuration without lossy mapping conversion."""
+    """Validate a programmatic Config with the same strict schema as YAML input."""
 
-    _validate_config(config)
+    parsed = _parse(_document(config))
+    _require(parsed == config, "Configuration normalization changed its value")
     return config
+
+
+def _check_no_symlink_ancestors(path: Path) -> None:
+    for parent in path.parents:
+        if parent == Path("/"):
+            break
+        if parent.is_symlink():
+            raise _invalid("Unsafe config directory")
 
 
 def _check_parent(path: Path) -> None:
     _require(path.is_absolute(), "Configuration path must be absolute")
     parent = path.parent
+    _check_no_symlink_ancestors(path)
     try:
         info = parent.lstat()
     except OSError as exc:
         raise _invalid("Config directory unavailable") from exc
     _require(
-        stat.S_ISDIR(info.st_mode) and not parent.is_symlink(),
+        stat.S_ISDIR(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and info.st_uid in {0, os.getuid()}
+        and not info.st_mode & 0o022,
         "Unsafe config directory",
     )
+
+
+def _ensure_default_parent(path: Path) -> None:
+    if path != default_path().expanduser().absolute():
+        return
+    parent = path.parent
+    if parent.exists() or parent.is_symlink():
+        return
+    missing: list[Path] = []
+    current = parent
+    while not current.exists() and not current.is_symlink():
+        missing.append(current)
+        current = current.parent
+    if current.is_symlink():
+        raise _invalid("Unsafe config directory")
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
+        try:
+            info = directory.lstat()
+        except OSError as exc:
+            raise _invalid("Cannot create private config directory") from exc
+        _require(
+            stat.S_ISDIR(info.st_mode)
+            and not stat.S_ISLNK(info.st_mode)
+            and info.st_uid == os.getuid()
+            and not info.st_mode & 0o077,
+            "Unsafe private config directory",
+        )
 
 
 def _read(path: Path) -> tuple[bytes, os.stat_result]:
@@ -388,7 +475,10 @@ def _read(path: Path) -> tuple[bytes, os.stat_result]:
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
             _require(
-                stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(),
+                stat.S_ISREG(info.st_mode)
+                and info.st_uid in {0, os.getuid()}
+                and not info.st_mode & 0o022
+                and info.st_nlink == 1,
                 "Unsafe config file",
             )
             data = stream.read(MAX_BYTES + 1)
@@ -481,10 +571,14 @@ def _render(config: Config, baseline: FileStamp | None) -> bytes:
     return data
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
+def _atomic_write(path: Path, data: bytes) -> bool:
+    """Replace one config file; return whether directory durability was confirmed."""
+
+    _ensure_default_parent(path)
     _check_parent(path)
     fd = -1
     temporary = ""
+    replaced = False
     try:
         fd, temporary = tempfile.mkstemp(prefix=".network-bridge-", dir=path.parent)
         os.fchmod(fd, 0o600)
@@ -494,11 +588,13 @@ def _atomic_write(path: Path, data: bytes) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
+        replaced = True
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(directory)
         finally:
             os.close(directory)
+        return True
     except OSError as exc:
         if fd >= 0:
             os.close(fd)
@@ -507,25 +603,66 @@ def _atomic_write(path: Path, data: bytes) -> None:
                 os.unlink(temporary)
             except OSError:
                 pass
+        if replaced:
+            return False
         raise _invalid("Cannot persist configuration") from exc
 
 
-def save(path: Path, config: Config, *, baseline: FileStamp | None = None) -> FileStamp:
-    """Atomically save the complete configuration after a conflict check."""
+def save(
+    path: Path,
+    config: Config,
+    *,
+    baseline: FileStamp | None = None,
+    source: FileStamp | None = None,
+) -> FileStamp:
+    """Save or Save As with source round-trip data and target conflict protection."""
 
     path = path.expanduser().absolute()
+    _ensure_default_parent(path)
+    source_stamp = source
+    if source_stamp is None and baseline is not None and baseline.path == path:
+        source_stamp = baseline
+    if source_stamp is not None:
+        _require(
+            _same_file(source_stamp.path, source_stamp), "Source configuration changed"
+        )
+
     exists = path.exists() or path.is_symlink()
     if exists:
         _require(
-            baseline is not None and _same_file(path, baseline),
+            baseline is not None
+            and baseline.path == path
+            and _same_file(path, baseline),
             "Configuration changed or target already exists",
         )
     else:
-        _require(
-            baseline is None or baseline.path != path, "Configuration target changed"
+        _require(baseline is None, "Configuration target changed")
+
+    data = _render(config, source_stamp)
+    durable = _atomic_write(path, data)
+    try:
+        saved, stamp = load(path)
+    except OperationError as exc:
+        if not durable:
+            raise OperationError(
+                ErrorCode.PERSISTENCE_UNCERTAIN,
+                "Configuration replacement occurred but final disk state is unreadable",
+                "config",
+            ) from exc
+        raise
+    expected = validate(config)
+    if saved != expected:
+        if not durable:
+            raise OperationError(
+                ErrorCode.PERSISTENCE_UNCERTAIN,
+                "Configuration replacement occurred but final disk content differs",
+                "config",
+            )
+        raise _invalid("Saved configuration verification failed")
+    if not durable:
+        raise OperationError(
+            ErrorCode.PERSISTENCE_UNCERTAIN,
+            "Configuration content is present but directory durability is unconfirmed",
+            "config",
         )
-    data = _render(config, baseline if baseline and baseline.path == path else None)
-    _atomic_write(path, data)
-    saved, stamp = load(path)
-    _require(saved == validate(config), "Saved configuration verification failed")
     return stamp

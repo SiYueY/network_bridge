@@ -94,6 +94,42 @@ class DdsTests(unittest.TestCase):
         directory.feed(b"")
         self.assertTrue(directory.incomplete)
 
+    def test_allowlist_with_blocklist_and_builtin_scope(self):
+        base = DdsIntent(
+            90,
+            "192.0.2.1",
+            filtering="allowlist",
+            allowlist=(TopicRule("rt/*"),),
+            blocklist=(TopicRule("rt/private*"),),
+        )
+        rendered = json.loads(generate_configs("direct", base).local)
+        self.assertEqual(rendered["allowlist"], [{"name": "rt/*"}])
+        self.assertEqual(rendered["blocklist"], [{"name": "rt/private*"}])
+
+        allowed = replace(
+            base,
+            builtin_topics=(Builtin("rt/state", "Type", "reliable", "volatile", 1),),
+        )
+        generate_configs("direct", allowed)
+
+        blocked = replace(
+            base,
+            builtin_topics=(
+                Builtin("rt/private_state", "Type", "reliable", "volatile", 1),
+            ),
+        )
+        with self.assertRaises(OperationError):
+            generate_configs("direct", blocked)
+
+        outside = replace(
+            base,
+            allowlist=(TopicRule("sensor/*"),),
+            blocklist=(),
+            builtin_topics=(Builtin("rt/state", "Type", "reliable", "volatile", 1),),
+        )
+        with self.assertRaises(OperationError):
+            generate_configs("direct", outside)
+
     def test_reclaim_observed_scope(self):
         directory = Directory("g", frozenset({"lan", "wan"}))
         directory.feed(EVENT)

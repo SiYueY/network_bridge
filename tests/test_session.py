@@ -175,6 +175,99 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(owner.stopped)
         self.assertFalse(session.snapshot().units)
 
+    async def test_canceled_start_retains_cleanup_error_owner(self):
+        session = self.make_session()
+        owner = FakeOwner(Cleanup.PENDING)
+
+        async def canceled_cleanup(*_args, **_kwargs):
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                raise StartupCleanupError(owner) from None
+
+        with (
+            patch("network_bridge.session.artifact_path", return_value=Path("/router")),
+            patch("network_bridge.session.start_direct", side_effect=canceled_cleanup),
+        ):
+            task = asyncio.create_task(
+                session.start_dds(source_isolated=True, budget_confirmed=True)
+            )
+            await asyncio.sleep(0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        snapshot = session.snapshot()
+        self.assertEqual(len(snapshot.units), 1)
+        self.assertEqual(snapshot.units[0].cleanup, Cleanup.PENDING)
+        owner.cleanup = Cleanup.CONFIRMED
+        self.assertEqual((await session.close()).cleanup, Cleanup.CONFIRMED)
+
+    async def test_terminal_preparation_is_registered_before_close(self):
+        session = self.make_session()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        terminal_started = asyncio.Event()
+
+        async def target(*_args, **_kwargs):
+            entered.set()
+            await release.wait()
+            return object(), None
+
+        async def terminal(*_args, **_kwargs):
+            terminal_started.set()
+            await asyncio.sleep(30)
+            return 0
+
+        with (
+            patch.object(session, "_target", side_effect=target),
+            patch("network_bridge.session.open_remote", side_effect=terminal),
+        ):
+            task = asyncio.create_task(session.open_shell("robot"))
+            await entered.wait()
+            close = asyncio.create_task(session.close())
+            await asyncio.sleep(0)
+            release.set()
+            result = await close
+            self.assertEqual(result.cleanup, Cleanup.CONFIRMED)
+            self.assertFalse(terminal_started.is_set())
+            self.assertEqual(session.snapshot().state, "Idle")
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+    async def test_concurrent_stop_joins_one_withdrawal(self):
+        session = self.make_session()
+        owner = FakeOwner()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        calls = 0
+
+        async def slow_stop():
+            nonlocal calls
+            calls += 1
+            entered.set()
+            await release.wait()
+            owner.stopped = True
+            return OpResult("Stopped")
+
+        owner.stop = slow_stop
+        with (
+            patch("network_bridge.session.artifact_path", return_value=Path("/router")),
+            patch("network_bridge.session.start_direct", AsyncMock(return_value=owner)),
+        ):
+            await session.start_dds(source_isolated=True, budget_confirmed=True)
+
+        first = asyncio.create_task(session.stop_dds())
+        await entered.wait()
+        second = asyncio.create_task(session.stop_dds())
+        await asyncio.sleep(0)
+        self.assertEqual(calls, 1)
+        release.set()
+        a, b = await asyncio.gather(first, second)
+        self.assertEqual(a.cleanup, Cleanup.CONFIRMED)
+        self.assertEqual(b.cleanup, Cleanup.CONFIRMED)
+        self.assertEqual(calls, 1)
+
     async def test_mapping_owner_and_idempotent_stop(self):
         session = self.make_session()
         owner = FakeOwner()

@@ -18,15 +18,13 @@ htmlcov/
 *.whl
 *.zip
 
-# Local configuration and secrets (never commit live profiles or keys)
+# Local configuration and secrets
 /config.local.json
 /config.local/
 /.local/
 /runtime/
-/recovery/
 /logs/
 *.log
-/profiles.json
 .env
 .env.*
 !.env.example
