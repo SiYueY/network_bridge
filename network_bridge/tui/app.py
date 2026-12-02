@@ -12,6 +12,7 @@ from rich.text import Text
 from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.containers import Horizontal, Vertical
 from textual.content import Content
+from textual.css.query import NoMatches
 from textual.events import Blur, Enter, Focus, Leave, Resize
 from textual.geometry import Size
 from textual.widgets import Button, Input, OptionList, Static
@@ -183,22 +184,27 @@ class BridgeApp(App):
     def refresh_snapshot(self) -> None:
         if not self.is_mounted:
             return
-        # App.query_one resolves against the active screen. Modal detail pages do
-        # not own the main dashboard widgets, so refresh only while the dashboard
-        # is the foreground screen.
-        if not self.screen_stack or self.screen is not self.screen_stack[0]:
+        # Query the root dashboard explicitly. Modal screens are overlays and
+        # may leave App.screen pointing at the default screen while its children
+        # are not yet composed; skip until the dashboard widgets are available.
+        if not self.screen_stack:
+            return
+        dashboard = self.screen_stack[0]
+        if not dashboard.is_mounted:
+            return
+        try:
+            config_name = dashboard.query_one("#config-name", Static)
+        except NoMatches:
             return
         snapshot = self.session.snapshot()
         network = snapshot.config.network
         bridged = network.topology == "bridged"
-        self.query_one("#config-name", Static).update(
-            _cell(self.config_path.name, 24, "#929ca6", "right")
-        )
-        self.query_one("#local", Button).label = _node(
+        config_name.update(_cell(self.config_path.name, 24, "#929ca6", "right"))
+        dashboard.query_one("#local", Button).label = _node(
             "💻", "Local", self.local_ips[0] if self.local_ips else "Unknown"
         )
-        middle = self.query_one("#middle", Button)
-        left = self.query_one("#left-edge", Static)
+        middle = dashboard.query_one("#middle", Button)
+        left = dashboard.query_one("#left-edge", Static)
         middle.display = bridged
         left.display = bridged
         middle.label = _node(
@@ -214,8 +220,10 @@ class BridgeApp(App):
             if remotes
             else "Not configured"
         )
-        self.query_one("#remote", Button).label = _node("🤖", "Remote", remote_text)
-        self.query_one("#right-edge", Static).update(
+        dashboard.query_one("#remote", Button).label = _node(
+            "🤖", "Remote", remote_text
+        )
+        dashboard.query_one("#right-edge", Static).update(
             _cell("╶──────────╴", 12, "#89a7c1", "center")
         )
         left.update(_cell("· · · · · ·", 12, "#89a7c1", "center"))
@@ -260,14 +268,14 @@ class BridgeApp(App):
                 _cell(state, 8, color, "right"),
                 "  ›",
             )
-            self.query_one(f"#feature-{key}", Button).label = row
+            dashboard.query_one(f"#feature-{key}", Button).label = row
 
         reclaim_failed = (
             snapshot.last_failure is not None
             and snapshot.last_failure.error_code is ErrorCode.ECHO_INCOMPLETE
             and not any(item.kind == "dds" for item in snapshot.units)
         )
-        self.query_one("#global-status", Static).update(
+        dashboard.query_one("#global-status", Static).update(
             "⚠ Cleanup pending"
             if snapshot.pending
             else "⚠ DDS reclaim stopped"
@@ -276,7 +284,7 @@ class BridgeApp(App):
             if snapshot.state == "Stopping"
             else ""
         )
-        self.query_one("#connect", Button).tooltip = (
+        dashboard.query_one("#connect", Button).tooltip = (
             "Disconnect owned resources" if snapshot.units else "Show status"
         )
 

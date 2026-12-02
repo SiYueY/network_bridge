@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from textual.widgets import Select, TabbedContent, TextArea
+from textual.widgets import Input, Select, TabbedContent, TextArea
 
 from network_bridge.config import save
 from network_bridge.model import (
@@ -21,11 +21,13 @@ from network_bridge.model import (
 from network_bridge.tui.app import BridgeApp
 from network_bridge.tui.commands import parse, suggestions
 from network_bridge.tui.dialogs import (
+    ChoiceDialog,
     ConfirmDialog,
     HostDialog,
     RemoteDialog,
     SettingsDialog,
     TemporaryMappingDialog,
+    TopicSelectionDialog,
 )
 
 
@@ -61,6 +63,55 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(app.query_one("#middle").display)
             self.assertIn("/shell robot", suggestions("/shell", ("robot",)))
             self.assertEqual(parse("/config reload"), ("/config", "reload"))
+
+    async def test_f1_and_connect_open_their_actual_workflows(self):
+        app = self.make_app()
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.press("f1")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, SettingsDialog)
+            self.assertEqual(app.screen.query_one(TabbedContent).active, "general")
+            await pilot.click("#settings-cancel")
+            await pilot.pause()
+
+            command = app.query_one("#command", Input)
+            command.value = "/connect"
+            command.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, ChoiceDialog)
+            self.assertTrue(app.screen.query_one("#cancel"))
+
+    async def test_topic_selection_returns_exact_rules_and_blocks_incomplete(self):
+        app = self.make_app()
+        topics = (("rt/state", "pkg::State"), ("rt/cmd", "pkg::Command"))
+        results = []
+        async with app.run_test(size=(80, 24)) as pilot:
+            dialog = TopicSelectionDialog(
+                topics, selected=(TopicRule("rt/state", "pkg::State"),)
+            )
+            app.push_screen(dialog, callback=results.append)
+            await pilot.pause()
+            self.assertTrue(dialog.query_one("#topic-0").value)
+            self.assertFalse(dialog.query_one("#topic-1").value)
+            await pilot.click("#topic-1")
+            await pilot.click("#use")
+            await pilot.pause()
+            self.assertEqual(
+                results,
+                [
+                    (
+                        TopicRule("rt/state", "pkg::State"),
+                        TopicRule("rt/cmd", "pkg::Command"),
+                    )
+                ],
+            )
+
+            incomplete = TopicSelectionDialog(topics, incomplete=True)
+            app.push_screen(incomplete)
+            await pilot.pause()
+            self.assertTrue(incomplete.query_one("#use").disabled)
+            await pilot.click("#cancel")
 
     async def test_network_shortcuts_reuse_host_detail_pages(self):
         app = self.make_app()
