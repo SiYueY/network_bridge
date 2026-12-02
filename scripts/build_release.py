@@ -15,7 +15,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 DDS_ROUTER_SOURCE_COMMIT = "ba5f358801d8114be035cfbf8a140e00725154cc"
 FAST_DDS_VERSION = "2.14.7"
-LATEST_FAST_DDS_2_14_PATCH = "2.14.8"
+LATEST_FAST_DDS_2_14_PATCH = "2.14.7"
 LATEST_DDS_ROUTER_RELEASE = "3.5.4"
 LATEST_DDS_ROUTER_FAST_DDS = "3.6.2"
 SECURITY_REVIEW_DATE = "2026-12-02"
@@ -261,7 +261,7 @@ exec /usr/bin/python3 -I -B -c 'import sys; from pathlib import Path; root=Path(
                 "fixed_router_version": "2.3.0",
                 "fixed_router_status": "EOL",
                 "fixed_fastdds_version": FAST_DDS_VERSION,
-                "latest_fastdds_2_14_maintenance_patch": LATEST_FAST_DDS_2_14_PATCH,
+                "latest_fastdds_2_14_patch": LATEST_FAST_DDS_2_14_PATCH,
                 "latest_router_release": LATEST_DDS_ROUTER_RELEASE,
                 "latest_router_fastdds": LATEST_DDS_ROUTER_FAST_DDS,
                 "distribution_decision": (
@@ -269,7 +269,8 @@ exec /usr/bin/python3 -I -B -c 'import sys; from pathlib import Path; root=Path(
                 ),
                 "sources": [
                     "https://github.com/eProsima/DDS-Router/releases",
-                    "https://fast-dds.docs.eprosima.com/en/v2.14.8/notes/notes.html",
+                    "https://github.com/eProsima/Fast-DDS/releases",
+                    "https://github.com/eProsima/Fast-DDS/blob/master/RELEASE_SUPPORT.md",
                 ],
             },
             "artifacts": artifacts,
@@ -279,10 +280,10 @@ exec /usr/bin/python3 -I -B -c 'import sys; from pathlib import Path; root=Path(
                 "Ubuntu 24.04, real ARM64, Wi-Fi/mixed-path, and field qualification pending",
                 "DDS Router original CI provenance pending",
                 "DDS distribution is blocked: fixed DDS Router 2.3.0 is EOL and "
-                "pins Fast DDS 2.14.7, while Fast DDS 2.14.8 is the latest published "
-                "2.14 maintenance patch and includes additional security fixes. "
-                "Require explicit Router EOL/security-delta risk acceptance or migrate "
-                "to a supported Router and qualify Humble/Jazzy before distribution",
+                "receives no further bugfixes or security updates. Its pinned Fast DDS "
+                "2.14.7 is the current latest 2.14 LTS patch. Require explicit Router "
+                "EOL risk acceptance or migrate to a supported Router and qualify "
+                "Humble/Jazzy before distribution",
             ],
         }
         (release / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

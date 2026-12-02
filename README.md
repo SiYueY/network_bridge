@@ -118,7 +118,7 @@ Preview creates only the source-side LAN participant and Echo discovery. It
 does not create the Local/WAN data path. The Topics view lists discovered
 Topic/Type pairs; selecting them explicitly replaces the current rules with an
 exact Allowlist before Preview is withdrawn and Access starts. Saved
-Saved All/Allowlist/Blocklist policy can start Access directly when reclaim is
+All/Allowlist/Blocklist policy can start Access directly when reclaim is
 disabled; when both lists are present, Blocklist exclusions take precedence.
 
 Reclaim requires a Preview preflight that observes every selected source Topic
@@ -204,9 +204,8 @@ Cleanup Pending and is not guessed away.
 
 The application does not maintain a persistent Risk Journal. Transparent NAT
 remains disabled pending ordinary-user sudo/NAT qualification. DDS distribution
-is separately blocked by the pinned Router EOL and Fast DDS security delta; this
-is a release decision, not a reason to silently change the reproducible Router
-source.
+is separately blocked by the pinned DDS Router 2.3.0 EOL risk; this is a
+release decision, not a reason to silently change the reproducible Router source.
 
 ## Current qualification boundary
 
@@ -222,18 +221,19 @@ PS-05 still owns:
 - real ordinary-user sudo/NAT validation;
 - representative real robot/network qualification;
 - original DDS Router CI provenance;
-- explicit acceptance of DDS Router 2.3.0 EOL and the Fast DDS 2.14.7 → 2.14.8
-  security delta, or migration to a supported Router followed by Humble/Jazzy
-  compatibility and behavior qualification;
+- explicit acceptance of DDS Router 2.3.0 EOL risk, or migration to a
+  supported Router followed by Humble/Jazzy compatibility and behavior
+  qualification;
 - final release decision and release documentation.
 
-At the 2026-12-02 security review, the fixed Router source still declares Fast
-DDS 2.14.7. eProsima has published Fast DDS 2.14.8 with additional security
-fixes, and DDS Router 2.3.0 is the EOL final 2.x release. DDS Router 3.5.4 is
-available and declares Fast DDS 3.6.2, but it is not yet qualified against this
-application's ROS 2 Humble/Jazzy and platform matrix. The current fixed
-2.3.0/2.14.7 pair is retained only for reproducibility; it is not a security
-approval.
+At the 2026-12-02 security review, the fixed Router source declares Fast DDS
+2.14.7, which is the current latest 2.14 LTS patch and includes published security
+fixes. DDS Router 2.3.0 is nevertheless the EOL final 2.x release and receives no
+further bugfixes or security updates. DDS Router 3.5.4 is available and declares
+Fast DDS 3.6.2, but it is not yet qualified against this application's ROS 2
+Humble/Jazzy and platform matrix. The fixed 2.3.0/2.14.7 pair is retained only
+for reproducibility; distributing an EOL Router still requires explicit risk
+acceptance or a qualified migration.
 
 Any condition that cannot be exercised on available hardware remains explicitly
 Qualification Pending rather than being inferred from unit tests or QEMU.
