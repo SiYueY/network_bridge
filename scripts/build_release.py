@@ -13,7 +13,10 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-DDS_ROUTER_SOURCE_COMMIT = "ba5f358801d8114be035cfbf8a140e00725154cc"
+DDS_ROUTER_SOURCE_COMMIT = "736f282ea798e999a987654ed0f1c2d97fe55237"
+DDS_ROUTER_CI_RUN = 46833283453
+DDS_ROUTER_BUILD_BASELINE = "Ubuntu 22.04"
+DDS_ROUTER_QUALIFIED_TARGETS = ("Ubuntu 22.04", "Ubuntu 24.04")
 FAST_DDS_VERSION = "2.14.7"
 LATEST_FAST_DDS_2_14_PATCH = "2.14.7"
 LATEST_DDS_ROUTER_RELEASE = "3.5.4"
@@ -219,7 +222,7 @@ def build(args: argparse.Namespace) -> None:
         routers.mkdir(parents=True)
         artifacts = []
         for machine, arch in (("x86_64", "amd64"), ("aarch64", "arm64")):
-            source = args.routers.resolve() / f"ddsrouter-2.3.0-humble-{arch}.AppImage"
+            source = args.routers.resolve() / f"ddsrouter-2.3.0-{arch}.AppImage"
             sha = verify_artifact(source, machine)
             shutil.copy2(source, routers / source.name)
             artifacts.append(
@@ -227,11 +230,16 @@ def build(args: argparse.Namespace) -> None:
                     "name": source.name,
                     "arch": arch,
                     "version": "2.3.0",
-                    "build_os": "Ubuntu 22.04",
+                    "build_os": DDS_ROUTER_BUILD_BASELINE,
+                    "qualified_target_os": list(DDS_ROUTER_QUALIFIED_TARGETS),
                     "source_commit": DDS_ROUTER_SOURCE_COMMIT,
+                    "ci_run": DDS_ROUTER_CI_RUN,
                     "declared_fastdds_version": FAST_DDS_VERSION,
                     "sha256": sha,
-                    "provenance": "Historical candidate digest matched; original CI provenance pending",
+                    "provenance": (
+                        "DDS-Router CI built natively on Ubuntu 22.04 and "
+                        "qualified the exact artifact on Ubuntu 22.04/24.04"
+                    ),
                 }
             )
         launcher = release / "network-bridge"
@@ -277,13 +285,13 @@ exec /usr/bin/python3 -I -B -c 'import sys; from pathlib import Path; root=Path(
             "files": files,
             "limitations": [
                 "Transparent TCP disabled; ordinary-user sudo/NAT qualification pending",
-                "Ubuntu 24.04, real ARM64, Wi-Fi/mixed-path, and field qualification pending",
-                "DDS Router original CI provenance pending",
+                "Network Bridge end-to-end Ubuntu 24.04/real target ARM64, "
+                "Wi-Fi/mixed-path, and field qualification pending",
                 "DDS distribution is blocked: fixed DDS Router 2.3.0 is EOL and "
                 "receives no further bugfixes or security updates. Its pinned Fast DDS "
                 "2.14.7 is the current latest 2.14 LTS patch. Require explicit Router "
-                "EOL risk acceptance or migrate to a supported Router and qualify "
-                "Humble/Jazzy before distribution",
+                "EOL risk acceptance or migrate to a supported Router and requalify "
+                "the required middleware/platform matrix before distribution",
             ],
         }
         (release / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")

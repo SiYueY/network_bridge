@@ -1,4 +1,4 @@
-"""Generate private Fast DDS loopback-only tool environments."""
+"""Generate the Local DDS tool environment for the active Router config."""
 
 import shlex
 from dataclasses import dataclass
@@ -25,57 +25,75 @@ _XML = """<?xml version="1.0" encoding="UTF-8"?>
 </profiles>
 """
 
+_COMMON_UNSET = (
+    "ROS_STATIC_PEERS",
+    "ROS_DISCOVERY_SERVER",
+    "ROS_SUPER_CLIENT",
+    "ROS_LOCALHOST_ONLY",
+    "ROS_AUTOMATIC_DISCOVERY_RANGE",
+    "FASTDDS_BUILTIN_TRANSPORTS",
+)
+
 
 @dataclass(frozen=True)
 class EnvFiles:
     shell: str
-    xml: str
+    xml: str | None
 
 
-def render_environment(directory: Path, domain: int, runtime_profile: str) -> EnvFiles:
-    """Produce source-only shell exports and explicit UDP interface profile."""
-    if not directory.is_absolute() or type(domain) is not int or not 0 <= domain <= 232:
+def render_environment(directory: Path, domain: int, loopback_only: bool) -> EnvFiles:
+    """Produce one ROS-distribution-neutral environment for Local DDS tools."""
+    if (
+        not directory.is_absolute()
+        or type(domain) is not int
+        or not 0 <= domain <= 232
+        or type(loopback_only) is not bool
+    ):
         raise OperationError(ErrorCode.INVALID_SCOPE, "Invalid ROS environment scope")
+
     lines = [
         "# Source after your ROS distribution and workspace setup.",
         "export RMW_IMPLEMENTATION=rmw_fastrtps_cpp",
         f"export ROS_DOMAIN_ID={domain}",
-        f"export FASTRTPS_DEFAULT_PROFILES_FILE={shlex.quote(str(directory / 'udp.xml'))}",
-        "unset ROS_STATIC_PEERS",
     ]
-    if runtime_profile == "humble":
-        lines += ["export ROS_LOCALHOST_ONLY=0", "unset ROS_AUTOMATIC_DISCOVERY_RANGE"]
-    elif runtime_profile == "jazzy":
+    if loopback_only:
         lines += [
-            "unset ROS_LOCALHOST_ONLY",
-            "export ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET",
+            f"export FASTRTPS_DEFAULT_PROFILES_FILE={shlex.quote(str(directory / 'udp.xml'))}",
+            "unset FASTDDS_DEFAULT_PROFILES_FILE",
         ]
     else:
-        raise OperationError(ErrorCode.INVALID_SCOPE, "Unsupported ROS environment")
-    return EnvFiles("\n".join(lines) + "\n", _XML)
+        lines += [
+            "unset FASTRTPS_DEFAULT_PROFILES_FILE",
+            "unset FASTDDS_DEFAULT_PROFILES_FILE",
+        ]
+    lines += [f"unset {name}" for name in _COMMON_UNSET]
+    return EnvFiles("\n".join(lines) + "\n", _XML if loopback_only else None)
 
 
-def write_environment(directory: Path, domain: int, runtime_profile: str) -> None:
-    files = render_environment(directory, domain, runtime_profile)
+def write_environment(directory: Path, domain: int, loopback_only: bool) -> None:
+    files = render_environment(directory, domain, loopback_only)
     private_directory(directory)
-    atomic_private_write(directory / "udp.xml", files.xml.encode())
     atomic_private_write(directory / "env.sh", files.shell.encode())
+    xml = directory / "udp.xml"
+    if files.xml is None:
+        xml.unlink(missing_ok=True)
+    else:
+        atomic_private_write(xml, files.xml.encode())
 
 
 def child_environment(
-    directory: Path, domain: int, runtime_profile: str
+    directory: Path, domain: int, loopback_only: bool
 ) -> tuple[dict[str, str], tuple[str, ...]]:
-    """Apply the same profile as env.sh to one explicitly launched child."""
-    render_environment(directory, domain, runtime_profile)
+    """Apply the same distribution-neutral environment to one launched shell."""
+    render_environment(directory, domain, loopback_only)
     variables = {
         "RMW_IMPLEMENTATION": "rmw_fastrtps_cpp",
         "ROS_DOMAIN_ID": str(domain),
-        "FASTRTPS_DEFAULT_PROFILES_FILE": str(directory / "udp.xml"),
     }
-    if runtime_profile == "humble":
-        variables["ROS_LOCALHOST_ONLY"] = "0"
-        unset = ("ROS_STATIC_PEERS", "ROS_AUTOMATIC_DISCOVERY_RANGE")
+    unset = list(_COMMON_UNSET)
+    unset += ["FASTDDS_DEFAULT_PROFILES_FILE"]
+    if loopback_only:
+        variables["FASTRTPS_DEFAULT_PROFILES_FILE"] = str(directory / "udp.xml")
     else:
-        variables["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "SUBNET"
-        unset = ("ROS_STATIC_PEERS", "ROS_LOCALHOST_ONLY")
-    return variables, unset
+        unset.append("FASTRTPS_DEFAULT_PROFILES_FILE")
+    return variables, tuple(unset)

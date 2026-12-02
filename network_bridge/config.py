@@ -239,13 +239,18 @@ def _matches(rule: TopicRule, builtin: Builtin) -> bool:
 def validate_dds(intent: DdsIntent) -> None:
     _require(
         type(intent.lan_domain) is int
-        and type(intent.loopback_domain) is int
+        and type(intent.local_domain) is int
         and 0 <= intent.lan_domain <= 232
-        and 0 <= intent.loopback_domain <= 232
-        and intent.lan_domain != intent.loopback_domain,
+        and 0 <= intent.local_domain <= 232
+        and intent.lan_domain != intent.local_domain,
         "Invalid DDS domains",
     )
-    for ip in (intent.lan_interface, intent.bridge_wan_ip, intent.local_wan_ip):
+    for ip in (
+        intent.lan_interface,
+        intent.local_interface,
+        intent.bridge_wan_ip,
+        intent.local_wan_ip,
+    ):
         _ip(ip)
     _port(intent.bridge_wan_port)
     _port(intent.local_wan_port)

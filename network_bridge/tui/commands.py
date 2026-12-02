@@ -52,15 +52,10 @@ def parse(text: str) -> tuple[str, ...]:
             if "confirm" not in rest[1:]:
                 raise ValueError(f"{command} {action} requires explicit confirm.")
             return args
-        if (
-            action in {"env", "shell"}
-            and len(rest) == 2
-            and rest[1] in {"humble", "jazzy"}
-        ):
+        if action in {"env", "shell"} and len(rest) == 1:
             return args
         raise ValueError(
-            "Use /dds status|preview confirm [trust]|start confirm [trust]|stop|"
-            "env humble|jazzy|shell humble|jazzy."
+            "Use /dds status|preview confirm [trust]|start confirm [trust]|stop|env|shell."
         )
     if command == "/tcp":
         if not rest or rest == ("status",):
@@ -121,10 +116,8 @@ def suggestions(text: str, targets: tuple[str, ...]) -> tuple[str, ...]:
         "/dds preview confirm",
         "/dds start confirm",
         "/dds stop",
-        "/dds env humble",
-        "/dds env jazzy",
-        "/dds shell humble",
-        "/dds shell jazzy",
+        "/dds env",
+        "/dds shell",
         "/tcp status",
         "/internet status",
         "/internet start confirm",

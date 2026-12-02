@@ -18,6 +18,7 @@ from textual.geometry import Size
 from textual.widgets import Button, Input, OptionList, Static
 
 from network_bridge.config import FileStamp, load, save
+from network_bridge.dds.configuration import local_interfaces
 from network_bridge.model import Cleanup, Config, ErrorCode, OperationError
 from network_bridge.network import addresses
 from network_bridge.session import Session
@@ -568,9 +569,12 @@ class BridgeApp(App):
             if choice not in {"preview", "start"}:
                 return
             all_scope = choice == "start" and policy.filtering == "all"
+            local = ", ".join(
+                local_interfaces(self.session.config.network.topology, policy)
+            )
             message = (
                 f"LAN domain {policy.lan_domain} on {policy.lan_interface}; "
-                f"Loopback domain {policy.loopback_domain}. "
+                f"Local domain {policy.local_domain} on {local}. "
                 "Confirm the selected source/network isolation and traffic budget."
             )
             if all_scope:
@@ -637,10 +641,8 @@ class BridgeApp(App):
         choices = [
             (f"Show discovered Topics ({len(unit.topics)})", "topics"),
             ("Stop DDS Access", "stop"),
-            ("Show Humble environment", "env-humble"),
-            ("Show Jazzy environment", "env-jazzy"),
-            ("Open Humble Local shell", "shell-humble"),
-            ("Open Jazzy Local shell", "shell-jazzy"),
+            ("Show Local tool environment", "env"),
+            ("Open Local DDS shell", "shell"),
         ]
         choice = await self.push_screen_wait(ChoiceDialog("DDS Access", tuple(choices)))
         if choice == "topics":
@@ -650,13 +652,11 @@ class BridgeApp(App):
         elif choice == "stop":
             result = await self.session.stop_dds()
             self.notify(f"DDS {result.state}.")
-        elif choice and choice.startswith("env-"):
-            profile = choice.removeprefix("env-")
-            env = self.session.dds_environment(profile)
+        elif choice == "env":
+            env = self.session.dds_environment()
             self.notify("source " + shlex.quote(str(env)), timeout=12)
-        elif choice and choice.startswith("shell-"):
-            profile = choice.removeprefix("shell-")
-            status = await self._native(lambda: self.session.open_dds_shell(profile))
+        elif choice == "shell":
+            status = await self._native(self.session.open_dds_shell)
             self.notify(f"DDS Local shell exited with status {status}.")
 
     async def _tcp_dialog(self) -> None:
@@ -964,12 +964,10 @@ class BridgeApp(App):
                     result = await self.session.stop_dds()
                     self.notify(f"DDS {result.state}.")
                 elif action == "env":
-                    env = self.session.dds_environment(rest[1])
+                    env = self.session.dds_environment()
                     self.notify("source " + shlex.quote(str(env)), timeout=12)
                 elif action == "shell":
-                    status = await self._native(
-                        lambda: self.session.open_dds_shell(rest[1])
-                    )
+                    status = await self._native(self.session.open_dds_shell)
                     self.notify(f"DDS Local shell exited with status {status}.")
             elif command == "/tcp":
                 action = rest[0] if rest else "status"

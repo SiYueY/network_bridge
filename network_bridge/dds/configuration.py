@@ -15,14 +15,36 @@ class RouterConfigs:
     bridge: str | None
 
 
-def _local(name: str, domain: int, address: str) -> dict:
+def _local(name: str, domain: int, interfaces: tuple[str, ...]) -> dict:
     return {
         "name": name,
         "kind": "local",
         "domain": domain,
         "transport": "udp",
-        "whitelist-interfaces": [address],
+        "whitelist-interfaces": list(interfaces),
     }
+
+
+def local_interfaces(topology: str, policy: DdsIntent) -> tuple[str, ...]:
+    """Return the Local-tool interfaces represented by the persisted policy.
+
+    Direct mode defaults to private loopback access. Bridged mode defaults the
+    Local DDS interface to the already-selected Local WAN address, matching the
+    normal PC-side Router deployment without duplicating an address in config.
+    An explicit local_interface overrides that inference; 127.0.0.1 therefore
+    selects an intentional loopback-only Local participant.
+    """
+
+    physical = policy.local_interface
+    if physical is None and topology == "bridged":
+        physical = policy.local_wan_ip
+
+    interfaces = ["127.0.0.1"]
+    if physical is not None:
+        physical = str(IPv4Address(physical))
+        if physical != "127.0.0.1":
+            interfaces.append(physical)
+    return tuple(interfaces)
 
 
 def _wan(address: str, port: int, connect: tuple[str, int] | None = None) -> dict:
@@ -109,7 +131,8 @@ def generate_configs(
         raise OperationError(
             ErrorCode.INVALID_SCOPE, "Reclaim requires verified volatile scope"
         )
-    lan = _local("lan", policy.lan_domain, policy.lan_interface)
+
+    lan = _local("lan", policy.lan_domain, (policy.lan_interface,))
     if preview:
         config = _render([lan, _echo()], policy, True)
         return (
@@ -117,9 +140,11 @@ def generate_configs(
             if topology == "direct"
             else RouterConfigs(None, config)
         )
-    local = _local("local", policy.loopback_domain, "127.0.0.1")
+
+    local = _local("local", policy.local_domain, local_interfaces(topology, policy))
     if topology == "direct":
         return RouterConfigs(_render([lan, local, _echo()], policy, False), None)
+
     if policy.bridge_wan_ip is None or policy.local_wan_ip is None:
         raise OperationError(ErrorCode.INVALID_SCOPE, "Missing WAN address")
     bridge_ip, local_ip = (
@@ -128,6 +153,7 @@ def generate_configs(
     )
     if bridge_ip == local_ip:
         raise OperationError(ErrorCode.INVALID_SCOPE, "WAN peers must be distinct")
+
     bridge = [lan, _wan(bridge_ip, policy.bridge_wan_port), _echo()]
     local_participants = [
         local,

@@ -35,6 +35,17 @@ class DdsTests(unittest.IsolatedAsyncioTestCase):
         left, right = json.loads(pair.local), json.loads(pair.bridge)
         self.assertEqual(left["allowlist"], right["allowlist"])
         self.assertEqual(left["specs"]["qos"]["history-depth"], 10)
+        self.assertEqual(
+            left["participants"][0]["whitelist-interfaces"],
+            ["127.0.0.1", "198.51.100.2"],
+        )
+
+        physical_direct = replace(policy, local_interface="192.0.2.9")
+        physical = json.loads(generate_configs("direct", physical_direct).local)
+        self.assertEqual(
+            physical["participants"][1]["whitelist-interfaces"],
+            ["127.0.0.1", "192.0.2.9"],
+        )
         preview = json.loads(generate_configs("bridged", policy, preview=True).bridge)
         self.assertEqual(
             [p["kind"] for p in preview["participants"]], ["local", "echo"]
@@ -63,11 +74,21 @@ class DdsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(parse_line(b"DDS Router running."))
 
     def test_environment(self):
-        for profile in ("humble", "jazzy"):
-            e = render_environment(Path("/tmp/test with spaces"), 42, profile)
-            self.assertIn("ROS_DOMAIN_ID=42", e.shell)
-            self.assertIn("<useBuiltinTransports>false", e.xml)
-            self.assertIn("127.0.0.1", e.xml)
+        loopback = render_environment(Path("/tmp/test with spaces"), 42, True)
+        self.assertIn("ROS_DOMAIN_ID=42", loopback.shell)
+        self.assertIn("FASTRTPS_DEFAULT_PROFILES_FILE=", loopback.shell)
+        self.assertIsNotNone(loopback.xml)
+        self.assertIn("<useBuiltinTransports>false", loopback.xml)
+        self.assertIn("127.0.0.1", loopback.xml)
+
+        physical = render_environment(Path("/tmp/test with spaces"), 42, False)
+        self.assertIn("ROS_DOMAIN_ID=42", physical.shell)
+        self.assertIn("unset FASTRTPS_DEFAULT_PROFILES_FILE", physical.shell)
+        self.assertIn("unset ROS_LOCALHOST_ONLY", physical.shell)
+        self.assertIn("unset ROS_AUTOMATIC_DISCOVERY_RANGE", physical.shell)
+        self.assertIsNone(physical.xml)
+        self.assertNotIn("humble", physical.shell.lower())
+        self.assertNotIn("jazzy", physical.shell.lower())
 
     def test_echo_boundaries(self):
         directory = Directory("restart", frozenset({"lan", "wan"}))

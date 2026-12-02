@@ -17,7 +17,7 @@ from network_bridge.dds.access import (
     start_local_config,
     verify_artifact,
 )
-from network_bridge.dds.configuration import generate_configs
+from network_bridge.dds.configuration import generate_configs, local_interfaces
 from network_bridge.dds.discovery import Directory, volatile_scope
 from network_bridge.model import (
     Cleanup,
@@ -79,7 +79,9 @@ async def inspect_dds_path(
     bridge: SshPath | None = None,
 ) -> tuple[str, ...]:
     """Use the same actual interface/route evidence before and during access."""
-    local_wanted = set() if preview else {"127.0.0.1"}
+    local_wanted = set()
+    if not preview:
+        local_wanted.update(local_interfaces("bridged" if bridge else "direct", policy))
     if bridge is None:
         local_wanted.add(policy.lan_interface)
         return _interface_facts(await addresses(), local_wanted, "Local")

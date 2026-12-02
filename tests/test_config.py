@@ -76,7 +76,8 @@ class ConfigTests(unittest.TestCase):
             dds=DdsIntent(
                 90,
                 "192.0.2.10",
-                loopback_domain=42,
+                local_domain=42,
+                local_interface="198.51.100.20",
                 bridge_wan_ip="198.51.100.10",
                 local_wan_ip="198.51.100.20",
                 bridge_wan_port=11666,

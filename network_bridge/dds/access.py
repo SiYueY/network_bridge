@@ -29,12 +29,12 @@ from network_bridge.runtime import atomic_private_write, private_directory
 
 _ARTIFACTS = {
     "x86_64": (
-        "ddsrouter-2.3.0-humble-amd64.AppImage",
-        "beabaef0cf0e008aa34c199ba4304e7f495bdbd795a83db55368d09c08dfc2f4",
+        "ddsrouter-2.3.0-amd64.AppImage",
+        "c774773ac31861be4c7e72ca6535ea9107bcf639de4d805b4ab378e8af23cdd2",
     ),
     "aarch64": (
-        "ddsrouter-2.3.0-humble-arm64.AppImage",
-        "66c2722ce906a016eb0458c3bf38f007df9bc1f21becea27b8604414886c80f1",
+        "ddsrouter-2.3.0-arm64.AppImage",
+        "e74a8c29f688da3d62653a4608b019e9ac21ccce16c80d799e3e155c77f55b7f",
     ),
 }
 

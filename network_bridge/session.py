@@ -14,6 +14,7 @@ from uuid import uuid4
 from network_bridge.config import validate
 from network_bridge.dds.access import DirectAccess, artifact_path, start_direct
 from network_bridge.dds.bridge import BridgedAccess, check_reclaim_scope, start_bridged
+from network_bridge.dds.configuration import local_interfaces
 from network_bridge.dds.environment import child_environment, write_environment
 from network_bridge.files import open_native
 from network_bridge.internet import InternetAccess, InternetSpec, start_internet
@@ -566,8 +567,8 @@ class Session:
         self._reclaim_monitors.pop("dds", None)
         return await self._stop("dds")
 
-    def dds_environment(self, runtime_profile: str) -> Path:
-        """Write and return the current Access-only Local DDS environment."""
+    def dds_environment(self) -> Path:
+        """Write and return the active Local DDS tool environment."""
 
         policy = self._config.dds
         owned = self._units.get("dds")
@@ -585,20 +586,26 @@ class Session:
             raise OperationError(
                 ErrorCode.INVALID_SCOPE, "DDS Preview has no Local tool environment"
             )
-        write_environment(local.work, policy.loopback_domain, runtime_profile)
+        interfaces = local_interfaces(self._config.network.topology, policy)
+        write_environment(
+            local.work,
+            policy.local_domain,
+            loopback_only=interfaces == ("127.0.0.1",),
+        )
         return local.work / "env.sh"
 
-    async def open_dds_shell(
-        self, runtime_profile: str, shell: Path = Path("/bin/bash")
-    ) -> int:
-        """Open a Local shell using the same private environment as env.sh."""
+    async def open_dds_shell(self, shell: Path = Path("/bin/bash")) -> int:
+        """Open a Local shell using the same environment as env.sh."""
 
-        env_path = self.dds_environment(runtime_profile)
+        env_path = self.dds_environment()
         policy = self._config.dds
         if policy is None:
             raise OperationError(ErrorCode.INVALID_SCOPE, "DDS is not configured")
+        interfaces = local_interfaces(self._config.network.topology, policy)
         environment, unset = child_environment(
-            env_path.parent, policy.loopback_domain, runtime_profile
+            env_path.parent,
+            policy.local_domain,
+            loopback_only=interfaces == ("127.0.0.1",),
         )
         return await self._run_local_terminal(
             "dds-shell",

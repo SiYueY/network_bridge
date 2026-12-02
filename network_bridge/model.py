@@ -152,7 +152,8 @@ class DdsIntent:
 
     lan_domain: int
     lan_interface: str
-    loopback_domain: int = 42
+    local_domain: int = 42
+    local_interface: str | None = None
     bridge_wan_ip: str | None = None
     local_wan_ip: str | None = None
     bridge_wan_port: int = 11666

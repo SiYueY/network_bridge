@@ -104,10 +104,8 @@ DDS supports Preview and Access with one concrete owner at a time.
 /dds preview confirm [trust]
 /dds start confirm [trust]
 /dds stop
-/dds env humble
-/dds env jazzy
-/dds shell humble
-/dds shell jazzy
+/dds env
+/dds shell
 ```
 
 `confirm` explicitly confirms the selected source/network isolation and traffic
@@ -124,8 +122,23 @@ disabled; when both lists are present, Blocklist exclusions take precedence.
 Reclaim requires a Preview preflight that observes every selected source Topic
 with explicit SET VOLATILE durability. During Access, discovery of a related
 endpoint with unknown or non-VOLATILE durability, or loss of discovery integrity,
-withdraws the reclaim-enabled Access. The private Local Loopback DDS environment
-and generated Fast DDS XML are removed with the owned DDS access.
+withdraws the reclaim-enabled Access.
+
+The Router binary is selected only by CPU architecture; ROS 2 Humble/Jazzy are
+not Router build profiles. The Local DDS participant always includes loopback.
+In Direct topology it is loopback-only unless `dds.local_interface` is set. In
+Bridged topology a blank `dds.local_interface` reuses `dds.local_wan_ip`,
+matching the normal PC-side Router configuration; setting it explicitly to
+`127.0.0.1` requests loopback-only isolation.
+
+`/dds env` and `/dds shell` use one ROS-distribution-neutral tool environment.
+When Local DDS is loopback-only, Network Bridge generates a private Fast DDS XML
+profile. When a physical Local interface is present, no private Fast DDS profile
+is needed. Existing ROS distribution/workspace setup remains the user's
+environment rather than a Network Bridge Humble/Jazzy profile. For mixed ROS 2
+distributions, incompatible ROS graph metadata such as `ros_discovery_info`
+must be handled explicitly in the saved DDS blocklist when applicable; Network
+Bridge does not hide that site policy inside the Router binary.
 
 DDS Router AppImages are not committed to the source repository. Source-mode
 DDS expects independently verified artifacts under:

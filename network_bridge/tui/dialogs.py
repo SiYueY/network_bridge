@@ -774,9 +774,16 @@ class SettingsDialog(ModalScreen[SettingsResult | None]):
                             id="dds-lan-interface",
                         )
                         yield Input(
-                            str(dds.loopback_domain if dds else 42),
-                            placeholder="Loopback domain",
-                            id="dds-loopback-domain",
+                            str(dds.local_domain if dds else 42),
+                            placeholder="Local domain",
+                            id="dds-local-domain",
+                        )
+                        yield Input(
+                            dds.local_interface or "" if dds else "",
+                            placeholder=(
+                                "Local DDS IPv4 (blank=auto; 127.0.0.1=loopback-only)"
+                            ),
+                            id="dds-local-interface",
                         )
                         with Vertical(
                             id="dds-bridged-fields",
@@ -974,12 +981,16 @@ class SettingsDialog(ModalScreen[SettingsResult | None]):
                     )
                 ),
                 lan_interface=self.query_one("#dds-lan-interface", Input).value.strip(),
-                loopback_domain=int(
+                local_domain=int(
                     _integer(
-                        self.query_one("#dds-loopback-domain", Input).value,
-                        "Loopback domain",
+                        self.query_one("#dds-local-domain", Input).value,
+                        "Local domain",
                     )
                 ),
+                local_interface=self.query_one(
+                    "#dds-local-interface", Input
+                ).value.strip()
+                or None,
                 bridge_wan_ip=self.query_one("#dds-bridge-wan-ip", Input).value.strip()
                 or None,
                 local_wan_ip=self.query_one("#dds-local-wan-ip", Input).value.strip()

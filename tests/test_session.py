@@ -468,9 +468,10 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         unit = session.snapshot().units[0]
         self.assertEqual(unit.mode, "Access")
         self.assertEqual(unit.topics, (("rt/state", "Type"),))
-        env = session.dds_environment("humble")
+        env = session.dds_environment()
         self.assertEqual(env, root / "env.sh")
         self.assertIn("ROS_DOMAIN_ID=42", env.read_text())
+        self.assertTrue((root / "udp.xml").is_file())
 
         preview_session = Session(
             session.config,
@@ -492,7 +493,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(preview_session.snapshot().units[0].mode, "Preview")
         with self.assertRaises(OperationError):
-            preview_session.dds_environment("humble")
+            preview_session.dds_environment()
 
     async def test_external_shell_command_is_independent_and_strict(self):
         session = self.make_session()
