@@ -8,17 +8,19 @@ import socket
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TypeVar
 from uuid import uuid4
 
 from network_bridge.config import validate
 from network_bridge.dds.access import DirectAccess, artifact_path, start_direct
-from network_bridge.dds.bridge import BridgedAccess, start_bridged
+from network_bridge.dds.bridge import BridgedAccess, check_reclaim_scope, start_bridged
 from network_bridge.dds.environment import child_environment, write_environment
 from network_bridge.files import open_native
 from network_bridge.internet import InternetAccess, InternetSpec, start_internet
 from network_bridge.model import (
     Cleanup,
     Config,
+    DdsIntent,
     ErrorCode,
     Mapping,
     OperationError,
@@ -27,7 +29,7 @@ from network_bridge.model import (
     StartupCleanupError,
 )
 from network_bridge.runtime import private_directory
-from network_bridge.shell import open_local, open_remote
+from network_bridge.shell import open_local, open_remote, proxy_apt_example
 from network_bridge.ssh import (
     ManagementCleanupError,
     ManagementHandle,
@@ -37,10 +39,14 @@ from network_bridge.ssh import (
     run_checked,
     target_paths,
 )
+from network_bridge.ssh import (
+    external_shell_command as build_external_shell_command,
+)
 from network_bridge.tcp import Forward, ForwardSpec, start_forward
 from network_bridge.terminal import Terminal
 
 OwnedHandle = DirectAccess | BridgedAccess | Forward | InternetAccess
+Persisted = TypeVar("Persisted")
 
 
 @dataclass(frozen=True)
@@ -109,6 +115,7 @@ class Session:
         self._task_kinds: dict[asyncio.Task[int], str] = {}
         self._pending: list[OpResult] = []
         self._pending_entries: list[ManagementHandle] = []
+        self._reclaim_monitors: dict[str, asyncio.Task[None]] = {}
         self._last_failure: OpResult | None = None
         self._closing = False
 
@@ -208,6 +215,18 @@ class Session:
         async with self._lock:
             self._check_config_locked(candidate)
         return candidate
+
+    async def update_config(
+        self, config: Config, persist: Callable[[Config], Persisted]
+    ) -> Persisted:
+        """Persist and commit one candidate inside the same Session mutation interval."""
+
+        candidate = validate(config)
+        async with self._lock:
+            self._check_config_locked(candidate)
+            result = persist(candidate)
+            self._config = candidate
+            return result
 
     async def apply_config(self, config: Config) -> None:
         """Replace validated intent only when active resources are unaffected."""
@@ -456,9 +475,95 @@ class Session:
                 await self._release_entry(management)
                 raise
 
-        return await self._start("dds", factory)
+        unit_id = await self._start("dds", factory)
+        if not preview and policy.reclaim:
+            self._reclaim_monitors[unit_id] = asyncio.create_task(
+                self._watch_reclaim(unit_id)
+            )
+        return unit_id
+
+    def check_dds_reclaim(
+        self, policy: DdsIntent | None = None
+    ) -> DirectAccess | BridgedAccess:
+        """Verify the active Preview's actual source Echo QoS before reclaim Access."""
+
+        selected = policy or self._config.dds
+        owned = self._units.get("dds")
+        if (
+            selected is None
+            or not selected.reclaim
+            or owned is None
+            or not isinstance(owned.handle, (DirectAccess, BridgedAccess))
+        ):
+            raise OperationError(
+                ErrorCode.INVALID_SCOPE, "Reclaim requires an active DDS Preview"
+            )
+        preview = (
+            owned.handle.preview
+            if isinstance(owned.handle, DirectAccess)
+            else owned.handle.local is None
+        )
+        if not preview:
+            raise OperationError(
+                ErrorCode.INVALID_SCOPE, "Reclaim preflight requires Preview mode"
+            )
+        allowed = frozenset((rule.name, rule.type) for rule in selected.allowlist)
+        owned.handle.directory.set_reclaim_guard(allowed, frozenset({"lan"}))
+        check_reclaim_scope(owned.handle, selected)
+        return owned.handle
+
+    def verify_dds_reclaim_evidence(
+        self, handle: DirectAccess | BridgedAccess, policy: DdsIntent
+    ) -> None:
+        """Recheck buffered Preview events after its native stdout has drained."""
+
+        check_reclaim_scope(handle, policy, allow_eof=True)
+
+    async def _watch_reclaim(self, unit_id: str) -> None:
+        current = asyncio.current_task()
+        try:
+            while True:
+                async with self._lock:
+                    owned = self._units.get(unit_id)
+                if owned is None:
+                    return
+                handle = owned.handle
+                if not handle.is_alive():
+                    return
+                directories = (
+                    [handle.directory]
+                    if isinstance(handle, (DirectAccess, BridgedAccess))
+                    else []
+                )
+                if isinstance(handle, BridgedAccess) and handle.local is not None:
+                    directories.append(handle.local.directory)
+                if any(
+                    directory.incomplete or directory.reclaim_violation
+                    for directory in directories
+                ):
+                    async with self._lock:
+                        self._last_failure = OpResult(
+                            "Failed",
+                            unit_id=unit_id,
+                            error_code=ErrorCode.ECHO_INCOMPLETE,
+                            message=(
+                                "DDS reclaim stopped because a related endpoint had "
+                                "unknown or non-VOLATILE durability"
+                            ),
+                        )
+                    await self._stop(unit_id, expected="dds")
+                    return
+                await asyncio.sleep(0.1)
+        finally:
+            if self._reclaim_monitors.get(unit_id) is current:
+                self._reclaim_monitors.pop(unit_id, None)
 
     async def stop_dds(self) -> OpResult:
+        task = self._reclaim_monitors.get("dds")
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._reclaim_monitors.pop("dds", None)
         return await self._stop("dds")
 
     def dds_environment(self, runtime_profile: str) -> Path:
@@ -639,6 +744,30 @@ class Session:
                 self._tasks.discard(task)
                 self._task_kinds.pop(task, None)
 
+    async def external_shell_command(self, target: str) -> str:
+        """Return a copyable independent SSH command for a configured target."""
+
+        path, bridge = await target_paths(
+            self._config.network, target, self._runtime, self._known_hosts
+        )
+        return build_external_shell_command(
+            path, bridge if target != "bridge" else None
+        )
+
+    def internet_apt_command(self) -> str:
+        """Return an explicit per-command APT proxy example for the active endpoint."""
+
+        owned = self._units.get("internet")
+        if owned is None or not isinstance(owned.handle, InternetAccess):
+            raise OperationError(
+                ErrorCode.INVALID_SCOPE, "Internet access is not active"
+            )
+        if owned.handle.reverse is None:
+            raise OperationError(
+                ErrorCode.INVALID_SCOPE, "Internet endpoint unavailable"
+            )
+        return proxy_apt_example(owned.handle.reverse.spec.listen_port)
+
     async def open_shell(
         self, target: str, *, proxy: bool = False, trust: bool = False
     ) -> int:
@@ -713,6 +842,11 @@ class Session:
             self._closing = True
             starts = tuple(self._starts.values())
             tasks = tuple(self._tasks)
+            monitors = tuple(self._reclaim_monitors.values())
+            self._reclaim_monitors.clear()
+        for task in monitors:
+            task.cancel()
+        await asyncio.gather(*monitors, return_exceptions=True)
         for task in starts:
             task.cancel()
         for task in tasks:

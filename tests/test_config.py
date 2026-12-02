@@ -52,13 +52,13 @@ class ConfigTests(unittest.TestCase):
             path.chmod(0o600)
             loaded, stamp = load(path)
             changed = replace(loaded, dds=replace(loaded.dds, trigger="any"))
-            stamp = save(path, changed, baseline=stamp)
+            stamp = save(path, changed, baseline=stamp, source=stamp)
             self.assertIn("# retained", path.read_text())
             self.assertEqual(load(path)[0], changed)
 
             path.write_text(path.read_text() + "# external\n")
             with self.assertRaises(OperationError):
-                save(path, changed, baseline=stamp)
+                save(path, changed, baseline=stamp, source=stamp)
 
     def test_complete_schema_roundtrip(self) -> None:
         config = Config(
@@ -177,6 +177,28 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(OperationError):
                 save(other, changed, source=source_stamp)
 
+    def test_save_as_does_not_inherit_target_document(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "target.yaml"
+            target.write_text(
+                "# unrelated target comment\n" + self._yaml(self.sample())
+            )
+            target.chmod(0o600)
+            _, target_stamp = load(target)
+            save(target, self.sample(), baseline=target_stamp, source=None)
+            self.assertNotIn("# unrelated target comment", target.read_text())
+            self.assertEqual(load(target)[0], self.sample())
+
+    @staticmethod
+    def _yaml(config: Config) -> str:
+        from io import StringIO
+
+        from network_bridge.config import _document, _yaml
+
+        stream = StringIO()
+        _yaml().dump(_document(config), stream)
+        return stream.getvalue()
+
     def test_post_replace_durability_uncertainty_is_explicit(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "config.yaml"
@@ -200,7 +222,7 @@ class ConfigTests(unittest.TestCase):
                 ),
                 self.assertRaises(OperationError) as caught,
             ):
-                save(path, changed, baseline=baseline)
+                save(path, changed, baseline=baseline, source=baseline)
             self.assertEqual(caught.exception.code, ErrorCode.PERSISTENCE_UNCERTAIN)
             self.assertEqual(load(path)[0], changed)
 

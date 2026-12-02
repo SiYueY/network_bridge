@@ -57,6 +57,7 @@ class MappingResult:
     index: int
     confirm_reverse: bool
     trust: bool
+    mapping: Mapping | None = None
 
 
 @dataclass(frozen=True)
@@ -91,48 +92,6 @@ def _host(host: str, user: str, port: str, identity: str) -> Host:
         int(_integer(port, "SSH port")),
         identity.strip() or None,
     )
-
-
-def _render_remotes(network: NetworkConfig) -> str:
-    rows = []
-    for name, remote in network.remotes:
-        ssh = remote.ssh
-        rows.append(
-            " | ".join(
-                (
-                    name,
-                    remote.address,
-                    ssh.host if ssh else "",
-                    ssh.user if ssh else "",
-                    str(ssh.port) if ssh else "",
-                    ssh.identity_file or "" if ssh else "",
-                )
-            )
-        )
-    return "\n".join(rows)
-
-
-def _parse_remotes(text: str) -> tuple[tuple[str, Remote], ...]:
-    result = []
-    for line_number, raw in enumerate(text.splitlines(), 1):
-        if not raw.strip():
-            continue
-        fields = [item.strip() for item in raw.split("|")]
-        if len(fields) != 6:
-            raise ValueError(
-                f"Remote line {line_number} needs: name | address | ssh_host | "
-                "ssh_user | ssh_port | identity_file."
-            )
-        name, address, ssh_host, ssh_user, ssh_port, identity = fields
-        ssh = None
-        if any((ssh_host, ssh_user, ssh_port, identity)):
-            if not ssh_host or not ssh_user:
-                raise ValueError(
-                    f"Remote line {line_number} has incomplete SSH fields."
-                )
-            ssh = _host(ssh_host, ssh_user, ssh_port or "22", identity)
-        result.append((name, Remote(address, ssh)))
-    return tuple(result)
 
 
 def _render_rules(rules: tuple[TopicRule, ...]) -> str:
@@ -298,6 +257,85 @@ class ChoiceDialog(ModalScreen[str | None]):
         self.dismiss(self._selected())
 
 
+class TopicListDialog(ModalScreen[None]):
+    def __init__(
+        self, topics: tuple[tuple[str, str], ...], *, incomplete: bool
+    ) -> None:
+        super().__init__()
+        self.topics = topics
+        self.incomplete = incomplete
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Static("Discovered DDS Topics", classes="dialog-title")
+            with VerticalScroll(classes="dialog-body"):
+                yield Static(
+                    "Discovery incomplete; this list is not authoritative."
+                    if self.incomplete
+                    else f"{len(self.topics)} source Topic/Type pair(s)."
+                )
+                for name, type_name in self.topics:
+                    yield Static(f"{name}  |  {type_name}", classes="dialog-message")
+            with Horizontal(classes="actions"):
+                yield Button("Close", id="close")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "close":
+            self.dismiss(None)
+
+
+class TopicSelectionDialog(ModalScreen[tuple[TopicRule, ...] | None]):
+    def __init__(
+        self,
+        topics: tuple[tuple[str, str], ...],
+        selected: tuple[TopicRule, ...] = (),
+        *,
+        incomplete: bool = False,
+    ) -> None:
+        super().__init__()
+        self.topics = topics
+        self.selected = {(item.name, item.type) for item in selected}
+        self.incomplete = incomplete
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Static("Select DDS Topics", classes="dialog-title")
+            with VerticalScroll(classes="dialog-body"):
+                yield Static(
+                    "Choose exact Topic/Type pairs. This replaces existing DDS rules."
+                )
+                if self.incomplete:
+                    yield Static(
+                        "Discovery is incomplete; this list cannot be used to build Access."
+                    )
+                elif not self.topics:
+                    yield Static("No source Topics discovered yet.")
+                for index, (name, type_name) in enumerate(self.topics):
+                    yield Checkbox(
+                        f"{name}  |  {type_name}",
+                        value=(name, type_name) in self.selected,
+                        id=f"topic-{index}",
+                    )
+            with Horizontal(classes="actions"):
+                yield Button("Cancel", id="cancel")
+                yield Button(
+                    "Use Selected",
+                    id="use",
+                    disabled=self.incomplete or not self.topics,
+                )
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cancel":
+            self.dismiss(None)
+        elif event.button.id == "use":
+            selected = tuple(
+                TopicRule(name, type_name)
+                for index, (name, type_name) in enumerate(self.topics)
+                if self.query_one(f"#topic-{index}", Checkbox).value
+            )
+            self.dismiss(selected)
+
+
 class TargetDialog(ModalScreen[TargetResult | None]):
     def __init__(self, title: str, targets: tuple[str, ...]) -> None:
         super().__init__()
@@ -397,17 +435,286 @@ class MappingDialog(ModalScreen[MappingResult | None]):
             )
 
 
+class HostDialog(ModalScreen[Host | None]):
+    def __init__(
+        self,
+        title: str,
+        host: Host | None = None,
+        *,
+        editable: bool = True,
+        details: str = "",
+    ) -> None:
+        super().__init__()
+        self.title_text = title
+        self.host = host
+        self.editable = editable
+        self.details = details
+
+    def compose(self) -> ComposeResult:
+        host, user, port, identity = _render_host(self.host)
+        with Vertical(classes="dialog"):
+            yield Static(self.title_text, classes="dialog-title")
+            with VerticalScroll(classes="dialog-body"):
+                if self.editable:
+                    yield Label("SSH host")
+                    yield Input(host, placeholder="hostname or IPv4", id="host-name")
+                    yield Label("SSH user")
+                    yield Input(user, placeholder="user", id="host-user")
+                    yield Label("SSH port")
+                    yield Input(port, placeholder="22", id="host-port")
+                    yield Label("Identity file (optional)")
+                    yield Input(
+                        identity, placeholder="/absolute/key", id="host-identity"
+                    )
+                else:
+                    yield Static(self.details, classes="dialog-message")
+            yield Static("", id="host-error")
+            with Horizontal(classes="actions"):
+                yield Button("Cancel" if self.editable else "Close", id="cancel")
+                if self.editable:
+                    yield Button("Save", id="save")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cancel":
+            self.dismiss(None)
+        elif event.button.id == "save":
+            try:
+                self.dismiss(
+                    _host(
+                        self.query_one("#host-name", Input).value,
+                        self.query_one("#host-user", Input).value,
+                        self.query_one("#host-port", Input).value,
+                        self.query_one("#host-identity", Input).value,
+                    )
+                )
+            except ValueError as exc:
+                self.query_one("#host-error", Static).update(str(exc))
+
+
+class RemoteDialog(ModalScreen[tuple[tuple[str, Remote], ...] | None]):
+    NEW = "__new__"
+
+    def __init__(
+        self,
+        network: NetworkConfig,
+        selected_name: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.remotes = dict(network.remotes)
+        self.selected_name = (
+            selected_name
+            if selected_name in self.remotes
+            else next(iter(self.remotes), self.NEW)
+        )
+
+    def _fields(self, name: str) -> tuple[str, str, str, str, str, str]:
+        remote = self.remotes.get(name)
+        if remote is None:
+            return "", "", "", "", "22", ""
+        host, user, port, identity = _render_host(remote.ssh)
+        return name, remote.address, host, user, port, identity
+
+    def compose(self) -> ComposeResult:
+        names = tuple(self.remotes)
+        selected = self.selected_name
+        options = [(name, name) for name in names] + [("New Remote", self.NEW)]
+        name, address, ssh_host, ssh_user, ssh_port, identity = self._fields(selected)
+        with Vertical(classes="dialog"):
+            yield Static("Remote Target", classes="dialog-title")
+            with VerticalScroll(classes="dialog-body"):
+                yield Label("Select an existing Remote or create a new one")
+                yield Select(
+                    options, value=selected, allow_blank=False, id="remote-select"
+                )
+                yield Label("Remote name")
+                yield Input(name, placeholder="robot", id="remote-name")
+                yield Label("Business IPv4 address")
+                yield Input(address, placeholder="192.0.2.20", id="remote-address")
+                yield Label("SSH host / user / port / identity (optional)")
+                yield Input(ssh_host, placeholder="SSH host", id="remote-ssh-host")
+                yield Input(ssh_user, placeholder="SSH user", id="remote-ssh-user")
+                yield Input(ssh_port, placeholder="22", id="remote-ssh-port")
+                yield Input(
+                    identity,
+                    placeholder="/absolute/key (optional)",
+                    id="remote-identity",
+                )
+                yield Static(
+                    "Leave all SSH fields blank when this Remote has no SSH endpoint."
+                )
+            yield Static("", id="remote-error")
+            with Horizontal(classes="actions"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Delete", id="delete")
+                yield Button("Save Remote", id="save-remote")
+
+    def _load_selected(self, name: str) -> None:
+        remote = self.remotes.get(name)
+        self.query_one("#remote-name", Input).value = "" if remote is None else name
+        self.query_one("#remote-address", Input).value = (
+            "" if remote is None else remote.address
+        )
+        host, user, port, identity = _render_host(
+            None if remote is None else remote.ssh
+        )
+        self.query_one("#remote-ssh-host", Input).value = host
+        self.query_one("#remote-ssh-user", Input).value = user
+        self.query_one("#remote-ssh-port", Input).value = port
+        self.query_one("#remote-identity", Input).value = identity
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "remote-select":
+            self.selected_name = str(event.value)
+            self._load_selected(self.selected_name)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        action = event.button.id
+        if action == "cancel":
+            self.dismiss(None)
+            return
+        if action == "delete":
+            if self.selected_name == self.NEW or self.selected_name not in self.remotes:
+                self.query_one("#remote-error", Static).update(
+                    "Select an existing Remote."
+                )
+                return
+            self.remotes.pop(self.selected_name)
+            self.dismiss(tuple(self.remotes.items()))
+            return
+        if action == "save-remote":
+            name = self.query_one("#remote-name", Input).value.strip()
+            address = self.query_one("#remote-address", Input).value.strip()
+            ssh_host = self.query_one("#remote-ssh-host", Input).value.strip()
+            ssh_user = self.query_one("#remote-ssh-user", Input).value.strip()
+            ssh_port = self.query_one("#remote-ssh-port", Input).value.strip()
+            identity = self.query_one("#remote-identity", Input).value.strip()
+            try:
+                if not name or not address:
+                    raise ValueError(
+                        "Remote name and business IPv4 address are required."
+                    )
+                ssh = None
+                if any((ssh_host, ssh_user, identity)) or ssh_port not in {"", "22"}:
+                    if not ssh_host or not ssh_user:
+                        raise ValueError(
+                            "SSH host and user are both required when SSH is configured."
+                        )
+                    ssh = _host(ssh_host, ssh_user, ssh_port or "22", identity)
+                if self.selected_name != self.NEW and self.selected_name != name:
+                    self.remotes.pop(self.selected_name, None)
+                self.remotes[name] = Remote(address, ssh)
+                self.dismiss(tuple(self.remotes.items()))
+            except ValueError as exc:
+                self.query_one("#remote-error", Static).update(str(exc))
+
+
+class TemporaryMappingDialog(ModalScreen[MappingResult | None]):
+    def __init__(self, targets: tuple[str, ...]) -> None:
+        super().__init__()
+        self.targets = targets
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Static("Temporary TCP Mapping", classes="dialog-title")
+            with VerticalScroll(classes="dialog-body"):
+                yield Static(
+                    "Temporary only: this mapping is not written to the YAML configuration."
+                )
+                yield Label("Direction")
+                yield Select(
+                    (
+                        ("Local forward (-L)", "local"),
+                        ("Reverse forward (-R)", "reverse"),
+                    ),
+                    value="local",
+                    allow_blank=False,
+                    id="temporary-direction",
+                )
+                yield Label("SSH target")
+                yield Select(
+                    ((target, target) for target in self.targets),
+                    value=self.targets[0] if self.targets else Select.NULL,
+                    allow_blank=False,
+                    id="temporary-target",
+                )
+                yield Label("Destination IPv4")
+                yield Input(placeholder="127.0.0.1", id="temporary-destination")
+                yield Label("Destination port")
+                yield Input(placeholder="e.g. 8080", id="temporary-destination-port")
+                yield Label("Local listen port (optional; auto if empty)")
+                yield Input(placeholder="auto", id="temporary-listen-port")
+                yield Checkbox(
+                    "Confirm trusted remote loopback policy for reverse mapping",
+                    id="temporary-reverse",
+                )
+                yield Checkbox(
+                    "First use: let native OpenSSH ask about a new Host Key",
+                    id="temporary-trust",
+                )
+            yield Static("", id="temporary-error")
+            with Horizontal(classes="actions"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Start", id="start")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "cancel":
+            self.dismiss(None)
+            return
+        if event.button.id != "start":
+            return
+        try:
+            direction = str(self.query_one("#temporary-direction", Select).value)
+            target = self.query_one("#temporary-target", Select).value
+            if target is Select.NULL:
+                raise ValueError("Select an SSH target.")
+            destination = self.query_one("#temporary-destination", Input).value.strip()
+            destination_port = _integer(
+                self.query_one("#temporary-destination-port", Input).value,
+                "Destination port",
+            )
+            listen_port = _integer(
+                self.query_one("#temporary-listen-port", Input).value,
+                "Listen port",
+                optional=True,
+            )
+            mapping = Mapping(
+                direction,
+                str(target),
+                destination,
+                int(destination_port),
+                listen_port,
+            )
+            self.dismiss(
+                MappingResult(
+                    0,
+                    self.query_one("#temporary-reverse", Checkbox).value,
+                    self.query_one("#temporary-trust", Checkbox).value,
+                    mapping,
+                )
+            )
+        except (ValueError, TypeError) as exc:
+            self.query_one("#temporary-error", Static).update(str(exc))
+
+
 class SettingsDialog(ModalScreen[SettingsResult | None]):
-    def __init__(self, path: Path, config: Config) -> None:
+    def __init__(
+        self,
+        path: Path,
+        config: Config,
+        *,
+        initial_tab: str = "general",
+        local_ips: tuple[str, ...] = (),
+    ) -> None:
         super().__init__()
         self.path = path
         self.config = config
+        self.network = config.network
+        self.initial_tab = initial_tab
+        self.local_ips = local_ips
+        self._filtering = config.dds.filtering if config.dds else "all"
 
     def compose(self) -> ComposeResult:
-        network = self.config.network
-        bridge_host, bridge_user, bridge_port, bridge_identity = _render_host(
-            network.bridge
-        )
+        network = self.network
         dds = self.config.dds
         tcp = self.config.tcp
         internet = self.config.internet
@@ -415,7 +722,7 @@ class SettingsDialog(ModalScreen[SettingsResult | None]):
 
         with Vertical(classes="dialog settings-dialog"):
             yield Static("Settings", classes="dialog-title")
-            with TabbedContent(initial="general", classes="dialog-body"):
+            with TabbedContent(initial=self.initial_tab, classes="dialog-body"):
                 with TabPane("General", id="general"):
                     with VerticalScroll(classes="settings-scroll"):
                         yield Label("Configuration file")
@@ -437,28 +744,19 @@ class SettingsDialog(ModalScreen[SettingsResult | None]):
                             allow_blank=False,
                             id="topology",
                         )
-                        yield Label("Bridge SSH: host / user / port / identity file")
-                        yield Input(
-                            bridge_host, placeholder="bridge host", id="bridge-host"
+                        yield Label("Local")
+                        yield Button("View Local (read-only)", id="network-local")
+                        yield Button(
+                            "Edit Bridge SSH",
+                            id="network-bridge",
+                            classes="" if network.topology == "bridged" else "hidden",
                         )
-                        yield Input(
-                            bridge_user, placeholder="bridge user", id="bridge-user"
-                        )
-                        yield Input(bridge_port, placeholder="22", id="bridge-port")
-                        yield Input(
-                            bridge_identity,
-                            placeholder="/absolute/key (optional)",
-                            id="bridge-identity",
-                        )
+                        yield Button("Manage Remote targets", id="network-remotes")
                         yield Checkbox(
                             "Confirm removing Bridge configuration when switching to Direct",
                             id="confirm-direct",
+                            classes=("" if network.topology == "bridged" else "hidden"),
                         )
-                        yield Label(
-                            "Remotes: name | address | ssh_host | ssh_user | ssh_port | "
-                            "identity_file"
-                        )
-                        yield TextArea(_render_remotes(network), id="remotes")
                 with TabPane("Bridge", id="bridge-settings"):
                     with VerticalScroll(classes="settings-scroll"):
                         yield Label("DDS")
@@ -480,26 +778,31 @@ class SettingsDialog(ModalScreen[SettingsResult | None]):
                             placeholder="Loopback domain",
                             id="dds-loopback-domain",
                         )
-                        yield Input(
-                            dds.bridge_wan_ip or "" if dds else "",
-                            placeholder="Bridge WAN IPv4 (Bridged)",
-                            id="dds-bridge-wan-ip",
-                        )
-                        yield Input(
-                            dds.local_wan_ip or "" if dds else "",
-                            placeholder="Local WAN IPv4 (Bridged)",
-                            id="dds-local-wan-ip",
-                        )
-                        yield Input(
-                            str(dds.bridge_wan_port if dds else 11666),
-                            placeholder="Bridge WAN port",
-                            id="dds-bridge-wan-port",
-                        )
-                        yield Input(
-                            str(dds.local_wan_port if dds else 11777),
-                            placeholder="Local WAN port",
-                            id="dds-local-wan-port",
-                        )
+                        with Vertical(
+                            id="dds-bridged-fields",
+                            classes="" if network.topology == "bridged" else "hidden",
+                        ):
+                            yield Label("Bridged WAN")
+                            yield Input(
+                                dds.bridge_wan_ip or "" if dds else "",
+                                placeholder="Bridge WAN IPv4",
+                                id="dds-bridge-wan-ip",
+                            )
+                            yield Input(
+                                dds.local_wan_ip or "" if dds else "",
+                                placeholder="Local WAN IPv4",
+                                id="dds-local-wan-ip",
+                            )
+                            yield Input(
+                                str(dds.bridge_wan_port if dds else 11666),
+                                placeholder="Bridge WAN port",
+                                id="dds-bridge-wan-port",
+                            )
+                            yield Input(
+                                str(dds.local_wan_port if dds else 11777),
+                                placeholder="Local WAN port",
+                                id="dds-local-wan-port",
+                            )
                         yield Select(
                             (
                                 ("All", "all"),
@@ -638,22 +941,19 @@ class SettingsDialog(ModalScreen[SettingsResult | None]):
 
     def _candidate(self) -> Config:
         topology = str(self.query_one("#topology", Select).value)
-        network = self.config.network
-        bridge = None
-        if topology == "bridged":
-            bridge = _host(
-                self.query_one("#bridge-host", Input).value,
-                self.query_one("#bridge-user", Input).value,
-                self.query_one("#bridge-port", Input).value,
-                self.query_one("#bridge-identity", Input).value,
+        network = self.network
+        bridge = network.bridge if topology == "bridged" else None
+        if topology == "bridged" and bridge is None:
+            raise ValueError(
+                "Configure the Bridge SSH endpoint before selecting Bridged."
             )
-        elif (
+        if (
             network.topology == "bridged"
+            and topology == "direct"
             and not self.query_one("#confirm-direct", Checkbox).value
         ):
             raise ValueError("Confirm Bridge removal before switching to Direct.")
-        remotes = _parse_remotes(self.query_one("#remotes", TextArea).text)
-        candidate_network = NetworkConfig(topology, remotes, bridge)
+        candidate_network = NetworkConfig(topology, network.remotes, bridge)
 
         dds = None
         if self.query_one("#dds-enabled", Checkbox).value:
@@ -754,8 +1054,87 @@ class SettingsDialog(ModalScreen[SettingsResult | None]):
             self.config.schema_version, candidate_network, dds, tcp, internet, files
         )
 
+    def _finish_filtering_change(
+        self, selected: str, result: ConfirmResult | None
+    ) -> None:
+        if result is None or not result.confirmed:
+            self.query_one("#dds-filtering", Select).value = self._filtering
+            return
+        allowlist = self.query_one("#dds-allowlist", TextArea)
+        blocklist = self.query_one("#dds-blocklist", TextArea)
+        if selected in {"all", "blocklist"}:
+            allowlist.text = ""
+        if selected in {"all", "allowlist"}:
+            blocklist.text = ""
+        self._filtering = selected
+        self.query_one("#dds-filtering", Select).value = selected
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "topology":
+            bridged = event.value == "bridged"
+            self.query_one("#network-bridge", Button).display = bridged
+            self.query_one("#confirm-direct", Checkbox).display = (
+                not bridged and self.network.topology == "bridged"
+            )
+            self.query_one("#dds-bridged-fields").display = bridged
+        elif event.select.id == "dds-filtering":
+            selected = str(event.value)
+            allowlist = self.query_one("#dds-allowlist", TextArea)
+            blocklist = self.query_one("#dds-blocklist", TextArea)
+            incompatible = (
+                bool(allowlist.text.strip()) and selected in {"all", "blocklist"}
+            ) or (bool(blocklist.text.strip()) and selected in {"all", "allowlist"})
+            if incompatible:
+                event.select.value = self._filtering
+                self.app.push_screen(
+                    ConfirmDialog(
+                        "Change DDS Filtering",
+                        "The selected mode cannot keep the current incompatible rules. "
+                        "Confirm to clear only those rules.",
+                        confirm_label="Clear incompatible rules",
+                    ),
+                    callback=lambda result: self._finish_filtering_change(
+                        selected, result
+                    ),
+                )
+            else:
+                self._filtering = selected
+
+    def _bridge_result(self, host: Host | None) -> None:
+        if host is not None:
+            self.network = NetworkConfig(
+                self.network.topology, self.network.remotes, host
+            )
+
+    def _remote_result(self, remotes: tuple[tuple[str, Remote], ...] | None) -> None:
+        if remotes is not None:
+            self.network = NetworkConfig(
+                self.network.topology, remotes, self.network.bridge
+            )
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         action = event.button.id or ""
+        if action == "network-local":
+            details = "Local is read-only.\n" + (
+                "\n".join(self.local_ips)
+                if self.local_ips
+                else "IPv4 addresses unavailable."
+            )
+            self.app.push_screen(
+                HostDialog("Local Host", editable=False, details=details)
+            )
+            return
+        if action == "network-bridge":
+            self.app.push_screen(
+                HostDialog("Bridge SSH", self.network.bridge),
+                callback=self._bridge_result,
+            )
+            return
+        if action == "network-remotes":
+            self.app.push_screen(
+                RemoteDialog(self.network), callback=self._remote_result
+            )
+            return
         if action == "settings-cancel":
             self.dismiss(None)
             return

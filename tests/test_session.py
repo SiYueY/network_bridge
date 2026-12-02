@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from network_bridge.dds.access import DirectAccess
+from network_bridge.dds.discovery import Directory
 from network_bridge.model import (
     Cleanup,
     Config,
@@ -20,6 +21,7 @@ from network_bridge.model import (
     Remote,
     StartupCleanupError,
     TcpIntent,
+    TopicRule,
 )
 from network_bridge.session import Session
 from network_bridge.ssh import ManagementCleanupError
@@ -83,6 +85,80 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await session.stop_dds()).cleanup, Cleanup.CONFIRMED)
         await session.apply_config(changed)
         self.assertEqual(session.config, changed)
+
+    async def test_config_persistence_callback_is_inside_session_commit(self):
+        session = self.make_session()
+        original = session.config
+        candidate = Config(
+            1,
+            NetworkConfig(
+                "direct",
+                (("robot", Remote("192.0.2.3", Host("robot-new.test", "dev"))),),
+            ),
+            dds=original.dds,
+        )
+        observed = []
+
+        result = await session.update_config(
+            candidate,
+            lambda value: (observed.append((value, session.config)), "persisted")[1],
+        )
+        self.assertEqual(result, "persisted")
+        self.assertEqual(observed, [(candidate, original)])
+        self.assertEqual(session.config, candidate)
+
+        with self.assertRaises(OperationError):
+            await session.update_config(
+                original,
+                lambda _value: (_ for _ in ()).throw(
+                    OperationError(ErrorCode.PERSISTENCE_UNCERTAIN, "uncertain")
+                ),
+            )
+        self.assertEqual(session.config, candidate)
+
+    async def test_reclaim_runtime_violation_triggers_owner_withdrawal(self):
+        session = self.make_session(
+            Config(
+                1,
+                NetworkConfig(
+                    "direct",
+                    (("robot", Remote("192.0.2.2", Host("robot.test", "dev"))),),
+                ),
+                dds=DdsIntent(
+                    90,
+                    "192.0.2.1",
+                    filtering="allowlist",
+                    allowlist=(TopicRule("rt/state", "Type"),),
+                    reclaim=True,
+                ),
+            )
+        )
+        directory = Directory(
+            "g",
+            frozenset({"lan", "local"}),
+            reclaim_allowed=frozenset({("rt/state", "Type")}),
+            reclaim_participants=frozenset({"lan", "local"}),
+        )
+        child = SimpleNamespace(is_alive=lambda: True)
+        owner = DirectAccess(child, directory, Path(self.temp.name) / "dds", False)
+        with (
+            patch("network_bridge.session.artifact_path", return_value=Path("/router")),
+            patch("network_bridge.session.start_direct", AsyncMock(return_value=owner)),
+        ):
+            await session.start_dds(
+                source_isolated=True,
+                budget_confirmed=True,
+                stable_volatile=True,
+            )
+        withdraw = AsyncMock(return_value=OpResult("Stopped"))
+        with patch.object(session, "_stop", withdraw):
+            directory.reclaim_violation = True
+            await asyncio.sleep(0.2)
+            withdraw.assert_awaited_once_with("dds", expected="dds")
+            self.assertEqual(
+                session.snapshot().last_failure.error_code, ErrorCode.ECHO_INCOMPLETE
+            )
+            await session.close()
 
     async def test_failed_start_never_becomes_ready(self):
         session = self.make_session()
@@ -417,6 +493,16 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(preview_session.snapshot().units[0].mode, "Preview")
         with self.assertRaises(OperationError):
             preview_session.dds_environment("humble")
+
+    async def test_external_shell_command_is_independent_and_strict(self):
+        session = self.make_session()
+        command = await session.external_shell_command("robot")
+        self.assertIn("ssh", command)
+        self.assertIn("robot.test", command)
+        self.assertIn("StrictHostKeyChecking=yes", command)
+        self.assertIn("ForwardAgent=no", command)
+        self.assertIn("ControlPath=none", command)
+        self.assertTrue(session._known_hosts.is_file())
 
     async def test_transparent_is_explicitly_unavailable(self):
         session = self.make_session()

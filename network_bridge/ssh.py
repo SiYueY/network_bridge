@@ -7,13 +7,11 @@ import os
 import re
 import shlex
 import signal
-import socket
 import stat
 import tempfile
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from ipaddress import IPv4Address
 from pathlib import Path
 
 from network_bridge.model import (
@@ -192,43 +190,6 @@ def verify_pinned_config(path: SshPath) -> None:
         raise OperationError(
             ErrorCode.IDENTITY_MISMATCH, "SSH configuration differs from pinned scope"
         )
-
-
-def ssh_identity_facts(path: SshPath) -> tuple[str, str]:
-    """Hash the exact pinned config and trusted known_hosts without following links."""
-    if path.known_hosts is None:
-        raise OperationError(ErrorCode.HOST_KEY_UNTRUSTED, "SSH trust path unavailable")
-    hashes: list[str] = []
-    for item, private in ((path.config, True), (path.known_hosts, False)):
-        try:
-            if any(parent.is_symlink() for parent in item.parents):
-                raise OperationError(
-                    ErrorCode.PATH_UNSAFE, "Untrusted SSH identity path"
-                )
-            fd = os.open(item, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != os.getuid()
-                    or info.st_mode & (0o077 if private else 0o022)
-                    or info.st_size > 1024 * 1024
-                ):
-                    raise OperationError(
-                        ErrorCode.PATH_UNSAFE, "Untrusted SSH identity file"
-                    )
-                data = stream.read(1024 * 1024 + 1)
-                if len(data) > 1024 * 1024:
-                    raise OperationError(
-                        ErrorCode.PATH_UNSAFE, "SSH identity file exceeds limit"
-                    )
-                hashes.append(hashlib.sha256(data).hexdigest())
-        except OSError as exc:
-            raise OperationError(
-                ErrorCode.HOST_KEY_UNTRUSTED, "SSH identity file unavailable"
-            ) from exc
-    verify_pinned_config(path)
-    return hashes[0], hashes[1]
 
 
 def build_argv(
@@ -592,30 +553,6 @@ async def run_checked(
             "Remote command failed",
         )
     return result
-
-
-async def resolve_address(host: Host) -> str:
-    """Resolve an explicit SSH host, refusing an ambiguous IPv4 selection."""
-    try:
-        return str(IPv4Address(host.host))
-    except ValueError:
-        try:
-            rows = await asyncio.wait_for(
-                asyncio.get_running_loop().getaddrinfo(
-                    host.host, host.port, family=socket.AF_INET, type=socket.SOCK_STREAM
-                ),
-                5,
-            )
-        except (OSError, asyncio.TimeoutError) as exc:
-            raise OperationError(
-                ErrorCode.PATH_UNKNOWN, "SSH host resolution failed"
-            ) from exc
-        addresses = {row[4][0] for row in rows}
-        if len(addresses) != 1:
-            raise OperationError(
-                ErrorCode.PATH_UNKNOWN, "Select a unique SSH IPv4 address"
-            ) from None
-        return addresses.pop()
 
 
 async def target_paths(

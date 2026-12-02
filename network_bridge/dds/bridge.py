@@ -124,22 +124,6 @@ async def inspect_dds_path(
     return facts
 
 
-async def inspect_bridge_artifact(path: SshPath, artifact: Path) -> tuple[str, str]:
-    """Bind the trusted artifact to the actual Bridge architecture and boot."""
-    arch = (await _remote(path, "/usr/bin/uname", "-m", timeout=5)).decode().strip()
-    digest = await asyncio.to_thread(verify_artifact, artifact, arch)
-    boot = (
-        (
-            await _remote(
-                path, "/usr/bin/cat", "/proc/sys/kernel/random/boot_id", timeout=5
-            )
-        )
-        .decode()
-        .strip()
-    )
-    return digest, boot
-
-
 async def _deploy(
     path: SshPath, artifact: Path, configuration: str, runtime: Path, work: str
 ) -> None:
@@ -298,14 +282,30 @@ class BridgedAccess:
 
 
 def check_reclaim_scope(
-    handle: DirectAccess | BridgedAccess, policy: DdsIntent
+    handle: DirectAccess | BridgedAccess,
+    policy: DdsIntent,
+    *,
+    allow_eof: bool = False,
 ) -> None:
     """Validate native discovery integrity and the confirmed volatile scope."""
     allowed = frozenset((rule.name, rule.type) for rule in policy.allowlist)
-    valid = volatile_scope(handle.directory, allowed, frozenset({"lan", "local"}))
+    valid = volatile_scope(
+        handle.directory,
+        allowed,
+        frozenset({"lan"}),
+        require_all=True,
+        allow_eof=allow_eof,
+    )
+    if isinstance(handle, DirectAccess) and not handle.preview:
+        valid = valid and volatile_scope(
+            handle.directory, allowed, frozenset({"local"}), allow_eof=allow_eof
+        )
     if isinstance(handle, BridgedAccess) and handle.local is not None:
         valid = valid and volatile_scope(
-            handle.local.directory, allowed, frozenset({"local"})
+            handle.local.directory,
+            allowed,
+            frozenset({"local"}),
+            allow_eof=allow_eof,
         )
     if not valid:
         raise OperationError(
@@ -346,11 +346,18 @@ async def start_bridged(
         .strip()
     )
     await _deploy(path, bridge_artifact, config, runtime, work)
+    participant_names = frozenset(
+        p["name"] for p in json.loads(config)["participants"] if p["kind"] != "echo"
+    )
     directory = Directory(
         work,
-        frozenset(
-            p["name"] for p in json.loads(config)["participants"] if p["kind"] != "echo"
+        participant_names,
+        reclaim_allowed=(
+            frozenset((rule.name, rule.type) for rule in policy.allowlist)
+            if policy.reclaim
+            else None
         ),
+        reclaim_participants=frozenset({"lan"}) if policy.reclaim else frozenset(),
     )
     command = shlex.join(("/bin/bash", work + "/lease.sh", work))
     try:
@@ -402,8 +409,40 @@ async def start_bridged(
             )
         if configurations.local is not None:
             access.local = await start_local_config(
-                configurations.local, local_artifact, runtime, False
+                configurations.local,
+                local_artifact,
+                runtime,
+                False,
+                reclaim_policy=policy if policy.reclaim else None,
             )
+        if policy.reclaim and not preview:
+            deadline = loop.time() + 5
+            while loop.time() < deadline:
+                try:
+                    check_reclaim_scope(access, policy)
+                    break
+                except OperationError as exc:
+                    if exc.code is not ErrorCode.ECHO_INCOMPLETE:
+                        raise
+                    if (
+                        access.directory.incomplete
+                        or access.directory.reclaim_violation
+                        or (
+                            access.local is not None
+                            and (
+                                access.local.directory.incomplete
+                                or access.local.directory.reclaim_violation
+                            )
+                        )
+                        or not access.is_alive()
+                    ):
+                        raise
+                    await asyncio.sleep(0.1)
+            else:
+                raise OperationError(
+                    ErrorCode.ECHO_INCOMPLETE,
+                    "Reclaim requires observed SET VOLATILE QoS for every allowed source Topic",
+                )
         return access
     except BaseException as exc:
         if isinstance(exc, StartupCleanupError):

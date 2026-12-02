@@ -2,8 +2,12 @@ import json
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
-from network_bridge.dds.configuration import generate_configs
+from network_bridge.dds.access import DirectAccess, start_direct
+from network_bridge.dds.bridge import check_reclaim_scope
+from network_bridge.dds.configuration import RouterConfigs, generate_configs
 from network_bridge.dds.discovery import MAX_LINE, Directory, parse_line, volatile_scope
 from network_bridge.dds.environment import render_environment
 from network_bridge.model import Builtin, DdsIntent, OperationError, TopicRule
@@ -11,7 +15,7 @@ from network_bridge.model import Builtin, DdsIntent, OperationError, TopicRule
 EVENT = b"New endpoint discovered: Endpoint{01.0f.23.d4.07.00.c0.0e.00.00.00.00|0.0.1.3;writer;Topic{rt/nb_lab/low_state;h10_w::msg::dds_::LowState_;TopicQoS{durability(Fuzzy{Level(SET) VOLATILE});depth(Fuzzy{Level(DEFAULT) 5000})}(payload::rtps::v0)};SpecificEndpointQoS{Partitions{};OwnershipStrength{0}};Active;lan}.\n"
 
 
-class DdsTests(unittest.TestCase):
+class DdsTests(unittest.IsolatedAsyncioTestCase):
     def test_configs(self):
         policy = DdsIntent(
             90,
@@ -130,6 +134,65 @@ class DdsTests(unittest.TestCase):
         with self.assertRaises(OperationError):
             generate_configs("direct", outside)
 
+    async def test_direct_access_wires_observed_reclaim_scope(self):
+        event = parse_line(EVENT)
+        policy = DdsIntent(
+            90,
+            "192.0.2.1",
+            filtering="allowlist",
+            allowlist=(TopicRule(event.name, event.type),),
+            reclaim=True,
+        )
+        directory = Directory(
+            "g",
+            frozenset({"lan", "local"}),
+            reclaim_allowed=frozenset({(event.name, event.type)}),
+            reclaim_participants=frozenset({"lan", "local"}),
+        )
+        directory.feed(EVENT)
+        handle = DirectAccess(
+            SimpleNamespace(is_alive=lambda: True),
+            directory,
+            Path("/tmp/direct-reclaim"),
+            False,
+        )
+        with (
+            patch(
+                "network_bridge.dds.access.generate_configs",
+                return_value=RouterConfigs("{}", None),
+            ),
+            patch(
+                "network_bridge.dds.access.start_local_config",
+                AsyncMock(return_value=handle),
+            ) as start_local,
+        ):
+            result = await start_direct(
+                policy,
+                Path("/router"),
+                Path("/tmp/runtime"),
+                preview=False,
+                source_isolated=True,
+                budget_confirmed=True,
+                stable_volatile=True,
+            )
+        self.assertIs(result, handle)
+        self.assertEqual(start_local.await_args.kwargs["reclaim_policy"], policy)
+
+    def test_reclaim_config_requires_runtime_volatile_preflight(self):
+        policy = DdsIntent(
+            90,
+            "192.0.2.1",
+            filtering="allowlist",
+            allowlist=(TopicRule("rt/state", "Type"),),
+            reclaim=True,
+        )
+        with self.assertRaises(OperationError):
+            generate_configs("direct", policy)
+        generated = json.loads(
+            generate_configs("direct", policy, stable_volatile=True).local
+        )
+        self.assertTrue(generated["specs"]["remove-unused-entities"])
+
     def test_reclaim_observed_scope(self):
         directory = Directory("g", frozenset({"lan", "wan"}))
         directory.feed(EVENT)
@@ -139,6 +202,64 @@ class DdsTests(unittest.TestCase):
         directory.feed(EVENT.replace(b"VOLATILE", b"TRANSIENT_LOCAL"))
         self.assertFalse(volatile_scope(directory, allowed, frozenset({"lan"})))
         self.assertTrue(volatile_scope(directory, allowed, frozenset({"wan"})))
+
+    def test_reclaim_requires_complete_observed_allowlist_and_runtime_guard(self):
+        event = parse_line(EVENT)
+        allowed = frozenset({(event.name, event.type), ("rt/other", "OtherType")})
+        incomplete = Directory("g", frozenset({"lan"}))
+        incomplete.feed(EVENT)
+        self.assertFalse(
+            volatile_scope(incomplete, allowed, frozenset({"lan"}), require_all=True)
+        )
+
+        exact = frozenset({(event.name, event.type)})
+        guarded = Directory(
+            "g",
+            frozenset({"lan"}),
+            reclaim_allowed=exact,
+            reclaim_participants=frozenset({"lan"}),
+        )
+        guarded.feed(EVENT)
+        policy = DdsIntent(
+            90,
+            "192.0.2.1",
+            filtering="allowlist",
+            allowlist=(TopicRule(event.name, event.type),),
+            reclaim=True,
+        )
+        handle = DirectAccess(None, guarded, Path("/tmp/preview"), True)
+        check_reclaim_scope(handle, policy)
+
+        guarded.feed(EVENT.replace(b"VOLATILE", b"TRANSIENT_LOCAL"))
+        self.assertTrue(guarded.reclaim_violation)
+        with self.assertRaises(OperationError):
+            check_reclaim_scope(handle, policy)
+
+        previously_unconfigured = Directory("history", frozenset({"lan"}))
+        previously_unconfigured.feed(EVENT.replace(b"VOLATILE", b"TRANSIENT_LOCAL"))
+        previously_unconfigured.feed(EVENT)
+        previously_unconfigured.set_reclaim_guard(exact, frozenset({"lan"}))
+        history_handle = DirectAccess(
+            None, previously_unconfigured, Path("/tmp/preview-history"), True
+        )
+        with self.assertRaises(OperationError):
+            check_reclaim_scope(history_handle, policy)
+
+        eof_only = Directory("eof", frozenset({"lan"}))
+        eof_only.feed(EVENT)
+        eof_handle = DirectAccess(None, eof_only, Path("/tmp/preview-eof"), True)
+        check_reclaim_scope(eof_handle, policy)
+        eof_only.feed(b"")
+        check_reclaim_scope(eof_handle, policy, allow_eof=True)
+
+        malformed = Directory("malformed", frozenset({"lan"}))
+        malformed.feed(b"New endpoint discovered: invalid\n")
+        malformed.feed(b"")
+        malformed_handle = DirectAccess(
+            None, malformed, Path("/tmp/preview-malformed"), True
+        )
+        with self.assertRaises(OperationError):
+            check_reclaim_scope(malformed_handle, policy, allow_eof=True)
 
     def test_native_configuration_variants(self):
         rule = TopicRule("rt/state", "Type")

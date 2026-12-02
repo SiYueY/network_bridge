@@ -7,8 +7,8 @@ COMMANDS = {
     "/config": "status / load / reload / save / save-as",
     "/dds": "status / preview / start / stop / env / shell",
     "/tcp": "status / start configured mapping / stop mapping",
-    "/internet": "status / start / stop",
-    "/shell": "Open native SSH for a configured target",
+    "/internet": "status / start / stop / uri / shell / apt",
+    "/shell": "Open native SSH; append command to copy an independent OpenSSH command",
     "/files": "Open native SFTP for a configured target",
     "/status": "Actual session state",
     "/disconnect": "Stop owned resources",
@@ -83,16 +83,23 @@ def parse(text: str) -> tuple[str, ...]:
             "Use /tcp status|start INDEX [confirm-reverse] [trust]|stop UUID."
         )
     if command == "/internet":
-        if not rest or rest == ("status",) or rest == ("stop",):
+        if not rest or rest in {("status",), ("stop",), ("uri",), ("shell",), ("apt",)}:
             return args
         if rest[0] == "start":
             _tokens(rest[1:], {"confirm", "trust"})
             if "confirm" not in rest[1:]:
                 raise ValueError("/internet start requires explicit confirm.")
             return args
-        raise ValueError("Use /internet status|start confirm [trust]|stop.")
+        raise ValueError(
+            "Use /internet status|start confirm [trust]|stop|uri|shell|apt."
+        )
+
     if command in {"/shell", "/files"}:
-        if not rest or len(rest) > 2:
+        if not rest:
+            raise ValueError(f"{command} requires TARGET.")
+        if command == "/shell" and len(rest) == 2 and rest[1] == "command":
+            return args
+        if len(rest) > 2:
             raise ValueError(f"{command} requires TARGET [trust].")
         if len(rest) == 2 and rest[1] != "trust":
             raise ValueError(f"{command} accepts only the optional trust flag.")
@@ -122,11 +129,16 @@ def suggestions(text: str, targets: tuple[str, ...]) -> tuple[str, ...]:
         "/internet status",
         "/internet start confirm",
         "/internet stop",
+        "/internet uri",
+        "/internet shell",
+        "/internet apt",
     ]
     for command in ("/shell", "/files"):
         for target in targets:
             quoted = shlex.quote(target)
             candidates.extend((f"{command} {quoted}", f"{command} {quoted} trust"))
+            if command == "/shell":
+                candidates.append(f"{command} {quoted} command")
     matches = tuple(item for item in candidates if item.startswith(text))
     if text in candidates and not any(item.startswith(text + " ") for item in matches):
         return ()

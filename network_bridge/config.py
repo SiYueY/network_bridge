@@ -620,8 +620,6 @@ def save(
     path = path.expanduser().absolute()
     _ensure_default_parent(path)
     source_stamp = source
-    if source_stamp is None and baseline is not None and baseline.path == path:
-        source_stamp = baseline
     if source_stamp is not None:
         _require(
             _same_file(source_stamp.path, source_stamp), "Source configuration changed"

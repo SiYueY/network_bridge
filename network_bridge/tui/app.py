@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shlex
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 
 from rich.cells import cell_len
@@ -23,10 +24,15 @@ from network_bridge.tui.commands import COMMANDS, parse, suggestions
 from network_bridge.tui.dialogs import (
     ChoiceDialog,
     ConfirmDialog,
+    HostDialog,
     MappingDialog,
+    RemoteDialog,
     SettingsDialog,
     SettingsResult,
     TargetDialog,
+    TemporaryMappingDialog,
+    TopicListDialog,
+    TopicSelectionDialog,
 )
 
 FEATURES = (
@@ -88,7 +94,8 @@ class BridgeApp(App):
     BINDINGS = [
         ("ctrl+q", "safe_exit", "Exit"),
         ("ctrl+c", "cancel_worker", "Cancel"),
-        ("f1", "show_help", "Help"),
+        ("f1", "open_settings", "Settings"),
+        ("f2", "open_network", "Network"),
         ("ctrl+l", "focus_command", "Command"),
     ]
 
@@ -116,7 +123,7 @@ class BridgeApp(App):
                 yield Static("Network Bridge", id="heading")
                 yield Static("", id="global-status")
                 yield Static(self.config_path.name, id="config-name")
-                yield IconButton("🌐", id="network-button", tooltip="Current network")
+                yield IconButton("🌐", id="network-button", tooltip="Network")
             with Horizontal(id="network") as panel:
                 panel.border_title = "Network"
                 yield Button("", id="local", classes="host")
@@ -131,7 +138,7 @@ class BridgeApp(App):
                         f"{icon}  {title}", id=f"feature-{key}", classes="feature"
                     )
             with Horizontal(id="bar"):
-                yield IconButton("⚙︎", id="settings", tooltip="Help")
+                yield IconButton("⚙︎", id="settings", tooltip="Settings")
                 yield Input(
                     placeholder="Type a command...", id="command", select_on_focus=False
                 )
@@ -175,6 +182,11 @@ class BridgeApp(App):
 
     def refresh_snapshot(self) -> None:
         if not self.is_mounted:
+            return
+        # App.query_one resolves against the active screen. Modal detail pages do
+        # not own the main dashboard widgets, so refresh only while the dashboard
+        # is the foreground screen.
+        if not self.screen_stack or self.screen is not self.screen_stack[0]:
             return
         snapshot = self.session.snapshot()
         network = snapshot.config.network
@@ -250,9 +262,16 @@ class BridgeApp(App):
             )
             self.query_one(f"#feature-{key}", Button).label = row
 
+        reclaim_failed = (
+            snapshot.last_failure is not None
+            and snapshot.last_failure.error_code is ErrorCode.ECHO_INCOMPLETE
+            and not any(item.kind == "dds" for item in snapshot.units)
+        )
         self.query_one("#global-status", Static).update(
             "⚠ Cleanup pending"
             if snapshot.pending
+            else "⚠ DDS reclaim stopped"
+            if reclaim_failed
             else "Stopping"
             if snapshot.state == "Stopping"
             else ""
@@ -297,6 +316,15 @@ class BridgeApp(App):
         key = event.button.id
         if key == "settings":
             self.run_worker(self._settings(), exclusive=True, exit_on_error=False)
+        elif key == "network-button":
+            self.run_worker(
+                self._settings("network-settings"), exclusive=True, exit_on_error=False
+            )
+        elif key in {"local", "middle", "remote"}:
+            role = {"local": "local", "middle": "bridge", "remote": "remote"}[key]
+            self.run_worker(
+                self._host_details(role), exclusive=True, exit_on_error=False
+            )
         elif key == "connect":
             self.run_worker(self._connect(), exclusive=True, exit_on_error=False)
         elif key == "feature-dds":
@@ -315,13 +343,16 @@ class BridgeApp(App):
             self.run_worker(
                 self._target_dialog("files"), exclusive=True, exit_on_error=False
             )
-        elif key in {"network-button", "local", "middle", "remote"}:
-            self.run_worker(self._settings(), exclusive=True, exit_on_error=False)
 
-    async def _settings(self) -> None:
+    async def _settings(self, initial_tab: str = "general") -> None:
         try:
             result = await self.push_screen_wait(
-                SettingsDialog(self.config_path, self.session.config)
+                SettingsDialog(
+                    self.config_path,
+                    self.session.config,
+                    initial_tab=initial_tab,
+                    local_ips=self.local_ips,
+                )
             )
             if result is None:
                 return
@@ -330,6 +361,81 @@ class BridgeApp(App):
             self._notify_error(exc)
         finally:
             self.refresh_snapshot()
+
+    @staticmethod
+    def _save_verified(
+        path: Path,
+        candidate: Config,
+        *,
+        baseline: FileStamp | None,
+        source: FileStamp | None,
+    ) -> tuple[FileStamp, bool]:
+        try:
+            return save(path, candidate, baseline=baseline, source=source), True
+        except OperationError as exc:
+            if exc.code is not ErrorCode.PERSISTENCE_UNCERTAIN:
+                raise
+            disk, stamp = load(path)
+            if disk != candidate:
+                raise
+            return stamp, False
+
+    async def _persist_config(self, candidate: Config) -> None:
+        stamp, durable = await self.session.update_config(
+            candidate,
+            lambda value: self._save_verified(
+                self.config_path,
+                value,
+                baseline=self.config_stamp,
+                source=self.config_stamp,
+            ),
+        )
+        self.config_stamp = stamp
+        if not durable:
+            self.notify(
+                "Configuration content is present, but directory durability was not "
+                "confirmed. Do not treat this save as durable.",
+                severity="warning",
+                timeout=10,
+            )
+
+    async def _promote_dds_preview(
+        self, candidate: Config | None = None, *, all_confirmed: bool = False
+    ) -> None:
+        current = self.session.config
+        selected = current if candidate is None else candidate
+        policy = selected.dds
+        if policy is None:
+            raise ValueError("DDS is not configured.")
+        if candidate is None and policy.filtering == "all" and not all_confirmed:
+            confirm = await self.push_screen_wait(
+                ConfirmDialog(
+                    "Start Unfiltered DDS Access",
+                    "This explicitly starts bidirectional All access for the selected "
+                    "source/network scope.",
+                    confirm_label="Start All Access",
+                )
+            )
+            if not confirm.confirmed:
+                return
+        evidence = self.session.check_dds_reclaim(policy) if policy.reclaim else None
+        stopped = await self.session.stop_dds()
+        if stopped.cleanup is not Cleanup.CONFIRMED:
+            raise OperationError(
+                ErrorCode.CLEANUP_PENDING,
+                "DDS Preview cleanup is not confirmed; Access was not started",
+            )
+        if evidence is not None:
+            self.session.verify_dds_reclaim_evidence(evidence, policy)
+        if selected != current:
+            await self._persist_config(selected)
+        await self.session.start_dds(
+            source_isolated=True,
+            budget_confirmed=True,
+            stable_volatile=policy.reclaim,
+            interactive_auth=True,
+        )
+        self.notify("DDS Access started.")
 
     async def _apply_settings(self, result: SettingsResult) -> None:
         if result.action in {"load", "reload"}:
@@ -341,37 +447,66 @@ class BridgeApp(App):
             return
         if result.config is None:
             raise ValueError("Settings did not return a configuration.")
-        candidate = await self.session.check_config(result.config)
+        candidate = result.config
         target_stamp = self.config_stamp if result.action == "save" else None
         if result.action == "save-as" and result.replace_target:
             _, target_stamp = load(result.path)
-        try:
-            stamp = save(
+        stamp, durable = await self.session.update_config(
+            candidate,
+            lambda value: self._save_verified(
                 result.path,
-                candidate,
+                value,
                 baseline=target_stamp,
                 source=self.config_stamp,
-            )
-        except OperationError as exc:
-            if exc.code is not ErrorCode.PERSISTENCE_UNCERTAIN:
-                raise
-            disk, stamp = load(result.path)
-            if disk != candidate:
-                raise
-            await self.session.apply_config(candidate)
-            self.config_path = result.path
-            self.config_stamp = stamp
+            ),
+        )
+        self.config_path = result.path
+        self.config_stamp = stamp
+        if durable:
+            self.notify(f"Configuration saved: {result.path}")
+        else:
             self.notify(
-                "Configuration content is current, but directory durability was not "
-                "confirmed.",
+                "Configuration content is present, but directory durability was not "
+                "confirmed. Do not treat this save as durable.",
                 severity="warning",
                 timeout=10,
             )
-            return
-        await self.session.apply_config(candidate)
-        self.config_path = result.path
-        self.config_stamp = stamp
-        self.notify(f"Configuration saved: {result.path}")
+
+    async def _host_details(self, role: str) -> None:
+        try:
+            network = self.session.config.network
+            if role == "local":
+                details = "Local is read-only.\n" + (
+                    "\n".join(self.local_ips)
+                    if self.local_ips
+                    else "IPv4 addresses unavailable."
+                )
+                await self.push_screen_wait(
+                    HostDialog("Local Host", editable=False, details=details)
+                )
+                return
+            if role == "bridge":
+                if network.topology != "bridged":
+                    return
+                host = await self.push_screen_wait(
+                    HostDialog("Bridge SSH", network.bridge)
+                )
+                if host is None:
+                    return
+                updated = replace(network, bridge=host)
+            elif role == "remote":
+                remotes = await self.push_screen_wait(RemoteDialog(network))
+                if remotes is None:
+                    return
+                updated = replace(network, remotes=remotes)
+            else:
+                raise ValueError("Unknown Network host role.")
+            candidate = replace(self.session.config, network=updated)
+            await self._apply_settings(
+                SettingsResult("save", self.config_path, candidate)
+            )
+        except (OperationError, OSError, ValueError) as exc:
+            self.notify(str(exc), severity="error", timeout=10)
 
     async def _connect(self) -> None:
         if self.session.snapshot().units:
@@ -411,61 +546,100 @@ class BridgeApp(App):
             (item for item in self.session.snapshot().units if item.kind == "dds"),
             None,
         )
+        policy = self.session.config.dds
+        if policy is None:
+            raise ValueError("DDS is not configured.")
+
         if unit is None:
+            choices = [("Preview source discovery", "preview")]
+            if not policy.reclaim:
+                choices.append(("Start saved/manual Access scope", "start"))
             choice = await self.push_screen_wait(
-                ChoiceDialog(
-                    "DDS Access",
-                    (
-                        ("Preview source discovery", "preview"),
-                        ("Start saved/manual Access scope", "start"),
-                    ),
+                ChoiceDialog("DDS Access", tuple(choices))
+            )
+            if choice not in {"preview", "start"}:
+                return
+            all_scope = choice == "start" and policy.filtering == "all"
+            message = (
+                f"LAN domain {policy.lan_domain} on {policy.lan_interface}; "
+                f"Loopback domain {policy.loopback_domain}. "
+                "Confirm the selected source/network isolation and traffic budget."
+            )
+            if all_scope:
+                message += (
+                    " This explicitly starts unfiltered bidirectional All access."
+                )
+            confirm = await self.push_screen_wait(
+                ConfirmDialog(
+                    "DDS Preview" if choice == "preview" else "DDS Access",
+                    message,
+                    confirm_label="Preview" if choice == "preview" else "Start",
+                    trust=self.session.config.network.topology == "bridged",
                 )
             )
-            if choice in {"preview", "start"}:
-                policy = self.session.config.dds
-                if policy is None:
-                    raise ValueError("DDS is not configured.")
-                message = (
-                    f"LAN domain {policy.lan_domain} on {policy.lan_interface}; "
-                    f"Loopback domain {policy.loopback_domain}. "
-                    "Confirm that the selected source/network scope is isolated and "
-                    "the traffic/resource budget is acceptable."
-                )
-                confirm = await self.push_screen_wait(
-                    ConfirmDialog(
-                        "DDS Preview" if choice == "preview" else "DDS Access",
-                        message,
-                        confirm_label="Preview" if choice == "preview" else "Start",
-                        trust=self.session.config.network.topology == "bridged",
-                    )
-                )
-                if confirm.confirmed:
-                    await self.session.start_dds(
-                        preview=choice == "preview",
-                        source_isolated=True,
-                        budget_confirmed=True,
-                        interactive_auth=True,
-                        trust=confirm.trust,
-                    )
-                    self.notify(
-                        "DDS Preview started."
-                        if choice == "preview"
-                        else "DDS Access started."
-                    )
+            if not confirm.confirmed:
+                return
+            await self.session.start_dds(
+                preview=choice == "preview",
+                source_isolated=True,
+                budget_confirmed=True,
+                interactive_auth=True,
+                trust=confirm.trust,
+            )
+            self.notify(
+                "DDS Preview started." if choice == "preview" else "DDS Access started."
+            )
             return
 
-        choices = [("Stop DDS " + (unit.mode or unit.state), "stop")]
-        if unit.mode == "Access":
-            choices.extend(
-                (
-                    ("Show Humble environment", "env-humble"),
-                    ("Show Jazzy environment", "env-jazzy"),
-                    ("Open Humble Local shell", "shell-humble"),
-                    ("Open Jazzy Local shell", "shell-jazzy"),
-                )
+        if unit.mode == "Preview":
+            choices = [(f"Select discovered Topics ({len(unit.topics)})", "topics")]
+            if not policy.reclaim or policy.allowlist:
+                choices.append(("Start Access with saved/manual rules", "start"))
+            choices.append(("Stop DDS Preview", "stop"))
+            choice = await self.push_screen_wait(
+                ChoiceDialog("DDS Preview", tuple(choices))
             )
-        choice = await self.push_screen_wait(ChoiceDialog("DDS", tuple(choices)))
-        if choice == "stop":
+            if choice == "topics":
+                selected = await self.push_screen_wait(
+                    TopicSelectionDialog(
+                        unit.topics,
+                        policy.allowlist,
+                        incomplete=bool(unit.discovery_incomplete),
+                    )
+                )
+                if selected is None:
+                    return
+                if not selected:
+                    raise ValueError("Select at least one discovered Topic.")
+                candidate_policy = replace(
+                    policy,
+                    filtering="allowlist",
+                    allowlist=selected,
+                    blocklist=(),
+                )
+                candidate = replace(self.session.config, dds=candidate_policy)
+                await self._promote_dds_preview(candidate)
+            elif choice == "start":
+                await self._promote_dds_preview()
+            elif choice == "stop":
+                result = await self.session.stop_dds()
+                self.notify(f"DDS Preview {result.state}.")
+            return
+
+        choices = [
+            (f"Show discovered Topics ({len(unit.topics)})", "topics"),
+            ("Stop DDS Access", "stop"),
+            ("Show Humble environment", "env-humble"),
+            ("Show Jazzy environment", "env-jazzy"),
+            ("Open Humble Local shell", "shell-humble"),
+            ("Open Jazzy Local shell", "shell-jazzy"),
+        ]
+        choice = await self.push_screen_wait(ChoiceDialog("DDS Access", tuple(choices)))
+        if choice == "topics":
+            await self.push_screen_wait(
+                TopicListDialog(unit.topics, incomplete=bool(unit.discovery_incomplete))
+            )
+        elif choice == "stop":
             result = await self.session.stop_dds()
             self.notify(f"DDS {result.state}.")
         elif choice and choice.startswith("env-"):
@@ -485,19 +659,29 @@ class BridgeApp(App):
         intent = self.session.config.tcp
         if intent is not None and intent.mappings:
             choices.append(("Start a configured mapping", "start"))
+        if self._targets():
+            choices.append(("Add temporary mapping", "temporary"))
         choices.extend(
             (f"Stop {item.unit_id} ({item.endpoint or item.state})", item.unit_id)
             for item in active
         )
         choices.append(("Transparent TCP status", "transparent"))
         choice = await self.push_screen_wait(ChoiceDialog("TCP Access", tuple(choices)))
-        if choice == "start":
-            mapping = await self.push_screen_wait(
-                MappingDialog(intent.mappings if intent is not None else ())
-            )
-            if mapping is None:
-                return
-            selected = intent.mappings[mapping.index - 1]
+        if choice in {"start", "temporary"}:
+            if choice == "temporary":
+                mapping = await self.push_screen_wait(
+                    TemporaryMappingDialog(self._targets())
+                )
+                if mapping is None or mapping.mapping is None:
+                    return
+                selected = mapping.mapping
+            else:
+                mapping = await self.push_screen_wait(
+                    MappingDialog(intent.mappings if intent is not None else ())
+                )
+                if mapping is None:
+                    return
+                selected = intent.mappings[mapping.index - 1]
             if selected.direction == "reverse" and not mapping.confirm_reverse:
                 raise ValueError(
                     "Reverse mapping requires explicit loopback-policy confirmation."
@@ -536,13 +720,33 @@ class BridgeApp(App):
                     "Internet Access",
                     (
                         (f"Current endpoint: {active.endpoint}", "status"),
+                        ("Copy proxy URI", "uri"),
+                        ("Open Proxy Shell", "shell"),
+                        ("Copy per-command APT example", "apt"),
                         ("Stop Internet Access", "stop"),
                     ),
                 )
             )
-            if choice == "stop":
+            if choice == "uri":
+                if not active.endpoint:
+                    raise ValueError("Internet endpoint is unavailable.")
+                self.copy_to_clipboard(active.endpoint)
+                self.notify(f"Copied proxy URI: {active.endpoint}", timeout=8)
+            elif choice == "shell":
+                if active.target is None:
+                    raise ValueError("Internet target is unavailable.")
+                status = await self._native(
+                    lambda: self.session.open_shell(active.target, proxy=True)
+                )
+                self.notify(f"Proxy Shell exited with status {status}.")
+            elif choice == "apt":
+                self.copy_to_clipboard(self.session.internet_apt_command())
+                self.notify("Copied per-command APT proxy example.", timeout=8)
+            elif choice == "stop":
                 result = await self.session.stop_internet()
                 self.notify(f"Internet {result.state}.")
+            elif choice == "status":
+                self.notify(f"Internet endpoint: {active.endpoint}", timeout=10)
             return
         intent = self.session.config.internet
         if intent is None:
@@ -625,7 +829,9 @@ class BridgeApp(App):
             command, rest = args[0], args[1:]
             if command == "/help":
                 self.action_show_help()
-            elif command in {"/status", "/connect"}:
+            elif command == "/connect":
+                await self._connect()
+            elif command == "/status":
                 snapshot = self.session.snapshot()
                 detail = (
                     ", ".join(
@@ -655,53 +861,50 @@ class BridgeApp(App):
                     self.config_stamp = stamp
                     self.notify(f"Configuration loaded: {path}")
                 elif action == "save":
-                    try:
-                        stamp = save(
+                    stamp, durable = await self.session.update_config(
+                        self.session.config,
+                        lambda value: self._save_verified(
                             self.config_path,
-                            self.session.config,
+                            value,
                             baseline=self.config_stamp,
-                        )
-                    except OperationError as exc:
-                        if exc.code is not ErrorCode.PERSISTENCE_UNCERTAIN:
-                            raise
-                        disk, stamp = load(self.config_path)
-                        if disk != self.session.config:
-                            raise
+                            source=self.config_stamp,
+                        ),
+                    )
+                    self.config_stamp = stamp
+                    if durable:
+                        self.notify(f"Configuration saved: {self.config_path}")
+                    else:
                         self.notify(
-                            "Configuration content is current, but directory durability "
-                            "was not confirmed.",
+                            "Configuration content is present, but directory durability "
+                            "was not confirmed. Do not treat this save as durable.",
                             severity="warning",
                             timeout=10,
                         )
-                    self.config_stamp = stamp
-                    self.notify(f"Configuration saved: {self.config_path}")
                 elif action == "save-as":
                     path = Path(rest[1]).expanduser().absolute()
                     target_stamp = None
                     if len(rest) == 3:
                         _, target_stamp = load(path)
-                    try:
-                        stamp = save(
+                    stamp, durable = await self.session.update_config(
+                        self.session.config,
+                        lambda value: self._save_verified(
                             path,
-                            self.session.config,
+                            value,
                             baseline=target_stamp,
                             source=self.config_stamp,
-                        )
-                    except OperationError as exc:
-                        if exc.code is not ErrorCode.PERSISTENCE_UNCERTAIN:
-                            raise
-                        disk, stamp = load(path)
-                        if disk != self.session.config:
-                            raise
+                        ),
+                    )
+                    self.config_stamp = stamp
+                    self.config_path = path
+                    if durable:
+                        self.notify(f"Configuration saved as: {path}")
+                    else:
                         self.notify(
-                            "Save As content is current, but directory durability was "
-                            "not confirmed.",
+                            "Save As content is present, but directory durability was "
+                            "not confirmed. Do not treat this save as durable.",
                             severity="warning",
                             timeout=10,
                         )
-                    self.config_stamp = stamp
-                    self.config_path = path
-                    self.notify(f"Configuration saved as: {path}")
             elif command == "/dds":
                 action = rest[0] if rest else "status"
                 if action == "status":
@@ -724,16 +927,31 @@ class BridgeApp(App):
                         )
                 elif action in {"preview", "start"}:
                     trust = "trust" in rest[1:]
-                    unit_id = await self.session.start_dds(
-                        preview=action == "preview",
-                        source_isolated=True,
-                        budget_confirmed=True,
-                        interactive_auth=True,
-                        trust=trust,
+                    active = next(
+                        (
+                            item
+                            for item in self.session.snapshot().units
+                            if item.kind == "dds"
+                        ),
+                        None,
                     )
-                    self.notify(
-                        f"DDS {'Preview' if action == 'preview' else 'Access'} started ({unit_id})."
-                    )
+                    if (
+                        action == "start"
+                        and active is not None
+                        and active.mode == "Preview"
+                    ):
+                        await self._promote_dds_preview(all_confirmed=True)
+                    else:
+                        unit_id = await self.session.start_dds(
+                            preview=action == "preview",
+                            source_isolated=True,
+                            budget_confirmed=True,
+                            interactive_auth=True,
+                            trust=trust,
+                        )
+                        self.notify(
+                            f"DDS {'Preview' if action == 'preview' else 'Access'} started ({unit_id})."
+                        )
                 elif action == "stop":
                     result = await self.session.stop_dds()
                     self.notify(f"DDS {result.state}.")
@@ -795,7 +1013,32 @@ class BridgeApp(App):
                     self.notify(f"Mapping {rest[1]} {result.state}.")
             elif command == "/internet":
                 action = rest[0] if rest else "status"
-                if action == "status":
+                if action in {"uri", "apt", "shell"}:
+                    active = next(
+                        (
+                            item
+                            for item in self.session.snapshot().units
+                            if item.kind == "internet"
+                        ),
+                        None,
+                    )
+                    if active is None or active.target is None:
+                        raise ValueError("Internet access is not active.")
+                    if action == "uri":
+                        if not active.endpoint:
+                            raise ValueError("Internet endpoint is unavailable.")
+                        self.copy_to_clipboard(active.endpoint)
+                        self.notify(f"Copied proxy URI: {active.endpoint}", timeout=8)
+                    elif action == "apt":
+                        command_text = self.session.internet_apt_command()
+                        self.copy_to_clipboard(command_text)
+                        self.notify("Copied per-command APT proxy example.", timeout=8)
+                    else:
+                        status = await self._native(
+                            lambda: self.session.open_shell(active.target, proxy=True)
+                        )
+                        self.notify(f"Proxy Shell exited with status {status}.")
+                elif action == "status":
                     units = [
                         item
                         for item in self.session.snapshot().units
@@ -824,6 +1067,11 @@ class BridgeApp(App):
                     self.notify(f"Internet {result.state}.")
             elif command == "/shell":
                 target = rest[0]
+                if len(rest) == 2 and rest[1] == "command":
+                    command_text = await self.session.external_shell_command(target)
+                    self.copy_to_clipboard(command_text)
+                    self.notify("Copied independent OpenSSH command.", timeout=8)
+                    return
                 status = await self._native(
                     lambda: self.session.open_shell(
                         target, trust=len(rest) == 2 and rest[1] == "trust"
@@ -871,6 +1119,14 @@ class BridgeApp(App):
                 worker.cancel()
                 self.notify("Current UI operation canceled.")
                 return
+
+    def action_open_settings(self) -> None:
+        self.run_worker(self._settings(), exclusive=True, exit_on_error=False)
+
+    def action_open_network(self) -> None:
+        self.run_worker(
+            self._settings("network-settings"), exclusive=True, exit_on_error=False
+        )
 
     def action_show_help(self) -> None:
         self.notify(

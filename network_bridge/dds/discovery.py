@@ -111,19 +111,51 @@ def parse_line(line: bytes) -> DiscoveryEvent | None:
 class Directory:
     """Consume stdout without routing discovery events through a lossy log ring."""
 
-    def __init__(self, generation: str, participants: frozenset[str]) -> None:
+    def __init__(
+        self,
+        generation: str,
+        participants: frozenset[str],
+        *,
+        reclaim_allowed: frozenset[tuple[str, str]] | None = None,
+        reclaim_participants: frozenset[str] = frozenset(),
+    ) -> None:
         self.generation = generation
         self.participants = participants
         self.endpoints: dict[tuple[str, str], DiscoveryEvent] = {}
+        self.non_volatile_seen: set[tuple[str, str, str]] = set()
         self.incomplete = False
+        self.protocol_incomplete = False
+        self.reclaim_violation = False
+        self._reclaim_allowed = reclaim_allowed
+        self._reclaim_participants = reclaim_participants
         self.last_event: float | None = None
         self._buffer = bytearray()
         self._discard = False
+
+    def set_reclaim_guard(
+        self,
+        allowed: frozenset[tuple[str, str]],
+        participants: frozenset[str],
+    ) -> None:
+        """Bind the selected exact rule set to all observed and future QoS events."""
+
+        self._reclaim_allowed = allowed
+        self._reclaim_participants = participants
+        self.reclaim_violation = any(
+            participant in participants and (name, type_name) in allowed
+            for participant, name, type_name in self.non_volatile_seen
+        ) or any(
+            event.participant in participants
+            and (event.name, event.type) in allowed
+            and ("durability", "VOLATILE", "SET") not in event.qos
+            for event in self.endpoints.values()
+        )
 
     def _mark_incomplete(self) -> None:
         if not self.incomplete:
             logger.warning("DDS discovery integrity lost")
             self.incomplete = True
+        self.protocol_incomplete = True
 
     def feed(self, data: bytes) -> None:
         """Consume every complete LF-delimited record; EOF invalidates the directory."""
@@ -161,6 +193,19 @@ class Directory:
                 if key not in self.endpoints and len(self.endpoints) >= MAX_ENDPOINTS:
                     raise _invalid()
                 self.endpoints[key] = event
+                if ("durability", "VOLATILE", "SET") not in event.qos:
+                    observed = (event.participant, event.name, event.type)
+                    if observed not in self.non_volatile_seen:
+                        if len(self.non_volatile_seen) >= MAX_ENDPOINTS:
+                            self._mark_incomplete()
+                            return
+                        self.non_volatile_seen.add(observed)
+                    if (
+                        self._reclaim_allowed is not None
+                        and event.participant in self._reclaim_participants
+                        and (event.name, event.type) in self._reclaim_allowed
+                    ):
+                        self.reclaim_violation = True
             elif self.endpoints.pop(key, None) is None:
                 raise _invalid()
             self.last_event = monotonic()
@@ -183,12 +228,28 @@ def volatile_scope(
     directory: Directory,
     allowed: frozenset[tuple[str, str]],
     participants: frozenset[str],
+    *,
+    require_all: bool = False,
+    allow_eof: bool = False,
 ) -> bool:
-    """Only observed SET VOLATILE business endpoints satisfy a stable reclaim contract."""
-    if directory.incomplete:
+    """Require explicit SET VOLATILE QoS for every relevant observed endpoint."""
+    if (
+        directory.protocol_incomplete
+        or (directory.incomplete and not allow_eof)
+        or directory.reclaim_violation
+        or not allowed
+    ):
         return False
+    if any(
+        participant in participants and (name, type_name) in allowed
+        for participant, name, type_name in directory.non_volatile_seen
+    ):
+        return False
+    observed: set[tuple[str, str]] = set()
     for event in directory.endpoints.values():
-        if event.participant in participants and (event.name, event.type) in allowed:
+        topic = (event.name, event.type)
+        if event.participant in participants and topic in allowed:
+            observed.add(topic)
             if ("durability", "VOLATILE", "SET") not in event.qos:
                 return False
-    return True
+    return not require_all or observed == allowed

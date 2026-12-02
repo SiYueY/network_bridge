@@ -2,10 +2,10 @@
 
 Lightweight, portable terminal application for robot network access.
 
-The current source tree implements the PS-04 integration baseline for DDS,
-native SSH port mapping, Internet access, Shell, Files, and the production
-Textual configuration/operation flow. It is still a development build rather
-than a qualified portable release.
+The current source tree contains the PS-04 integration implementation and the
+Final Code & Documentation Closure Correction completed on 2026-12-02 against
+the frozen R8/R10/D7 contracts. This source build is not a qualified portable
+release.
 
 Transparent TCP through sshuttle remains deliberately unavailable. The
 ordinary-user sudo/NAT, DNAT/REDIRECT, parent-loss, and firewall-rule recovery
@@ -25,8 +25,9 @@ Authoritative documents:
 
 The source repository uses Python 3.10-3.12 and `uv.lock`. Runtime dependencies
 are Textual 8.2.8, sshuttle 2.0.0, proxy.py 2.4.10, and ruamel.yaml 0.19.1.
-Formal dependency provenance, licenses, portable assembly, and platform
-qualification are PS-05 work.
+The portable development candidate has been assembled with dependency and
+license closure. Real-platform qualification and the DDS Router EOL/security
+decision remain PS-05 release gates.
 
 ```bash
 UV_DEFAULT_INDEX=https://pypi.org/simple uv lock --check
@@ -63,13 +64,15 @@ The first Save creates the default private directory when necessary. An
 explicit configuration must already exist:
 
 ```bash
-uv run --locked python -m network_bridge --config /absolute/path/config.yaml
+uv run --frozen python -m network_bridge --config /absolute/path/config.yaml
 ```
 
 The Settings dialog contains three groups:
 
 - **General** — configuration path, Load, Reload, Save, and Save As.
-- **Network** — Direct/Bridged topology, Bridge SSH endpoint, and Remote entries.
+- **Network** — Direct/Bridged topology plus Local (read-only), Bridge SSH, and
+  Remote target navigation. Host details are opened in focused detail dialogs;
+  Remote entries are not edited as a pipe-delimited text file.
 - **Bridge** — DDS, TCP mappings/ranges, Internet, Files, and the common feature
   parameters.
 
@@ -112,10 +115,17 @@ budget. `trust` allows native OpenSSH to ask about a previously unknown Host
 Key on a Bridged path; it never disables Host Key verification.
 
 Preview creates only the source-side LAN participant and Echo discovery. It
-does not create the Local/WAN data path. Access uses the saved All/Allowlist/
-Blocklist policy, including Allowlist + Blocklist precedence, and exposes a
-private Local Loopback DDS environment. The generated `env.sh` and Fast DDS XML
-are removed with the owned DDS access.
+does not create the Local/WAN data path. The Topics view lists discovered
+Topic/Type pairs; selecting them explicitly replaces the current rules with an
+exact Allowlist before Preview is withdrawn and Access starts. Saved
+Saved All/Allowlist/Blocklist policy can start Access directly when reclaim is
+disabled; when both lists are present, Blocklist exclusions take precedence.
+
+Reclaim requires a Preview preflight that observes every selected source Topic
+with explicit SET VOLATILE durability. During Access, discovery of a related
+endpoint with unknown or non-VOLATILE durability, or loss of discovery integrity,
+withdraws the reclaim-enabled Access. The private Local Loopback DDS environment
+and generated Fast DDS XML are removed with the owned DDS access.
 
 DDS Router AppImages are not committed to the source repository. Source-mode
 DDS expects independently verified artifacts under:
@@ -124,12 +134,15 @@ DDS expects independently verified artifacts under:
 network_bridge/tools/ddsrouter/
 ```
 
-PS-05 assembles the final portable artifacts.
+The current development candidate contains the fixed amd64/arm64 Router
+artifacts. Final DDS distribution remains blocked by the Router EOL/security
+decision described under Current qualification boundary.
 
 ### TCP
 
 Transparent TCP remains unavailable until the sudo/NAT qualification gate
-passes. Saved OpenSSH mappings are independent of that gate:
+passes. Saved and temporary OpenSSH mappings are independent of that gate.
+Temporary mappings are not written to the YAML configuration:
 
 ```text
 /tcp status
@@ -146,22 +159,30 @@ of the trusted remote loopback policy.
 ```text
 /internet status
 /internet start confirm [trust]
+/internet uri
+/internet shell
+/internet apt
 /internet stop
 ```
 
 Direct mode owns a loopback proxy.py process and an independent SSH reverse
 mapping. Proxy mode reuses the explicitly configured existing HTTP/Mixed proxy
-and owns only the reverse transport. Network Bridge does not change global proxy
+and owns only the reverse transport. The active URI can be copied, Proxy Shell
+exports proxy variables only to that native shell, and the APT example is an
+explicit per-command option string. Network Bridge does not change global proxy
 settings.
 
 ### Shell and Files
 
 ```text
 /shell TARGET [trust]
+/shell TARGET command
 /files TARGET [trust]
 ```
 
-Both use the native controlling terminal and system OpenSSH. `trust` means
+Both use the native controlling terminal and system OpenSSH. `/shell TARGET
+command` copies an independent OpenSSH command for use outside the application.
+`trust` means
 `StrictHostKeyChecking=ask` for that first-use interaction. Normal connections
 use strict checking against Network Bridge's private `known_hosts`. Passwords,
 key passphrases, and Host Key confirmation remain owned by OpenSSH.
@@ -181,28 +202,38 @@ cleanup owner; and closing the Session prevents a terminal operation from
 becoming active after shutdown has begun. Unknown cleanup remains visible as
 Cleanup Pending and is not guessed away.
 
-The application does not maintain a persistent Risk Journal. The only currently
-unresolved high-risk gate is the ordinary-user transparent NAT path; it remains
-disabled rather than being simulated as qualified.
+The application does not maintain a persistent Risk Journal. Transparent NAT
+remains disabled pending ordinary-user sudo/NAT qualification. DDS distribution
+is separately blocked by the pinned Router EOL and Fast DDS security delta; this
+is a release decision, not a reason to silently change the reproducible Router
+source.
 
 ## Current qualification boundary
 
 Implemented source behavior and targeted tests do **not** constitute the final
-portable release qualification. PS-05 still owns:
+portable release qualification. The current development candidate has already
+completed dependency closure, license collection, portable directory/launcher
+assembly, fixed Router artifact hashing, manifest generation, and SHA256SUMS.
+PS-05 still owns:
 
-- dependency source/provenance and license closure;
-- portable directory and launcher assembly;
-- the fixed amd64/arm64 DDS Router artifacts; the fixed source declares Fast
-  DDS 2.14.7, which is the current supported 2.14 LTS patch as of the
-  2026-12-02 security review. DDS Router 2.3.0 itself is EOL, so final DDS
-  distribution requires explicit EOL risk acceptance or an approved supported
-  replacement;
 - Ubuntu 22.04/24.04 platform checks;
 - real ARM64 qualification;
 - representative Ethernet/Wi-Fi/mixed-path checks;
 - real ordinary-user sudo/NAT validation;
 - representative real robot/network qualification;
-- final manifest, SHA256SUMS, package size, and release documentation.
+- original DDS Router CI provenance;
+- explicit acceptance of DDS Router 2.3.0 EOL and the Fast DDS 2.14.7 → 2.14.8
+  security delta, or migration to a supported Router followed by Humble/Jazzy
+  compatibility and behavior qualification;
+- final release decision and release documentation.
+
+At the 2026-12-02 security review, the fixed Router source still declares Fast
+DDS 2.14.7. eProsima has published Fast DDS 2.14.8 with additional security
+fixes, and DDS Router 2.3.0 is the EOL final 2.x release. DDS Router 3.5.4 is
+available and declares Fast DDS 3.6.2, but it is not yet qualified against this
+application's ROS 2 Humble/Jazzy and platform matrix. The current fixed
+2.3.0/2.14.7 pair is retained only for reproducibility; it is not a security
+approval.
 
 Any condition that cannot be exercised on available hardware remains explicitly
 Qualification Pending rather than being inferred from unit tests or QEMU.

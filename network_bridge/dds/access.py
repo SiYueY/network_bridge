@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from network_bridge.dds.configuration import generate_configs
-from network_bridge.dds.discovery import Directory
+from network_bridge.dds.discovery import Directory, volatile_scope
 from network_bridge.model import (
     Cleanup,
     DdsIntent,
@@ -234,7 +234,38 @@ async def start_direct(
     configuration = configs.local
     if configuration is None:
         raise OperationError(ErrorCode.INVALID_SCOPE, "Missing direct config")
-    return await start_local_config(configuration, artifact, runtime, preview)
+    handle = await start_local_config(
+        configuration,
+        artifact,
+        runtime,
+        preview,
+        reclaim_policy=policy if policy.reclaim else None,
+    )
+    if policy.reclaim and not preview:
+        allowed = frozenset((rule.name, rule.type) for rule in policy.allowlist)
+        deadline = asyncio.get_running_loop().time() + 5
+        try:
+            while asyncio.get_running_loop().time() < deadline:
+                valid = volatile_scope(
+                    handle.directory, allowed, frozenset({"lan"}), require_all=True
+                ) and volatile_scope(handle.directory, allowed, frozenset({"local"}))
+                if valid:
+                    return handle
+                if handle.directory.incomplete or handle.directory.reclaim_violation:
+                    break
+                if not handle.is_alive():
+                    break
+                await asyncio.sleep(0.1)
+            raise OperationError(
+                ErrorCode.ECHO_INCOMPLETE,
+                "Reclaim requires observed SET VOLATILE QoS for every allowed source Topic",
+            )
+        except BaseException:
+            result = await handle.stop()
+            if result.cleanup is not Cleanup.CONFIRMED:
+                raise StartupCleanupError(handle) from None
+            raise
+    return handle
 
 
 async def start_local_config(
@@ -242,6 +273,8 @@ async def start_local_config(
     artifact: Path,
     runtime: Path,
     preview: bool,
+    *,
+    reclaim_policy: DdsIntent | None = None,
 ) -> DirectAccess:
     """Start a generated local Router and verify its actual configured bindings."""
     participants = json.loads(configuration)["participants"]
@@ -265,8 +298,22 @@ async def start_local_config(
         raise OperationError(
             ErrorCode.START_FAILED, "Local Router configuration unavailable"
         ) from exc
+    participant_names = frozenset(
+        p["name"] for p in participants if p["kind"] != "echo"
+    )
     directory = Directory(
-        work.name, frozenset(p["name"] for p in participants if p["kind"] != "echo")
+        work.name,
+        participant_names,
+        reclaim_allowed=(
+            frozenset((rule.name, rule.type) for rule in reclaim_policy.allowlist)
+            if reclaim_policy is not None
+            else None
+        ),
+        reclaim_participants=(
+            frozenset(name for name in participant_names if name in {"lan", "local"})
+            if reclaim_policy is not None
+            else frozenset()
+        ),
     )
     env = {**os.environ, "APPIMAGE_EXTRACT_AND_RUN": "1", "TMPDIR": str(work / "tmp")}
     child = None
